@@ -1,0 +1,33 @@
+{
+  "name": "@governor/cli",
+  "version": "0.0.0",
+  "description": "The govern CLI — speed limiter, circuit breaker, done-as-proof for agent loops",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "govern": "./dist/govern.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsup src/govern.ts --format esm --clean",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsup src/govern.ts --format esm && node dist/govern.js"
+  },
+  "dependencies": {
+    "@governor/adapter": "workspace:*",
+    "@governor/adapter-claude": "workspace:*",
+    "@governor/contract": "workspace:*",
+    "@governor/guards": "workspace:*",
+    "@governor/state": "workspace:*",
+    "@governor/verifier": "workspace:*",
+    "@iarna/toml": "^2.2.5",
+    "commander": "^12.1.0",
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.10.0",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.3"
+  }
+}
