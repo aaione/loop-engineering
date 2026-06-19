@@ -30,7 +30,8 @@ node --test --import tsx scripts/run-tests.ts --test-name-pattern="FSM"
 # the CLI (binary: govern)
 node packages/govern/dist/govern.js audit loop-contract.yaml   # exit 2 = errors (CI gate), 0 = clean/warnings
 node packages/govern/dist/govern.js init                       # scaffolds loop-contract.yaml + STATE.toml + .govern/
-node packages/govern/dist/govern.js run  loop-contract.yaml    # needs `claude` on PATH (or an injected adapter)
+node packages/govern/dist/govern.js run  loop-contract.yaml    # needs `claude` (or `--maker codex`) on PATH
+node packages/govern/dist/govern.js ack   loop-contract.yaml reject|approve  # human-ack a paused (AwaitingHuman) run
 ```
 
 - Package manager is **pnpm@10** (enforced via `packageManager`). Workspace layout: `packages/*`.

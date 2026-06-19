@@ -3,8 +3,14 @@
 > A governor for autonomous coding loops — speed limiter, circuit breaker, and done-as-proof.
 > It never provides the power.
 
-**Status: M0 scaffolding.** Only the monorepo skeleton and contract schemas are pinned here.
-No runtime logic is implemented yet. The project proceeds only if the M0 gate passes (see below).
+**Status: enterprise-grade deterministic shell (GATE-B true-bill reconciliation remains).** The
+deterministic runtime is implemented + tested (47 tests): L1 verifier (secret-stripped env), FSM,
+**four** circuit breakers (iteration / no-progress / per-run budget / global-daily ceiling), atomic
+STATE + `stop_proof` writeback, capability gate, `contract_ref` pin, **runtime forbidden_paths
+enforcement + node_modules tamper detection**, **run lock** (concurrent-run refusal), the **live L2
+heterogeneous judge**, and claude + codex makers (`--maker`) with pause-and-review (`govern ack
+reject|approve`). Remaining: true-bill invoice reconciliation (GATE-B) — cost is labeled
+`true_bill`/`estimate`/`none` on every proof but is not yet reconciled against vendor invoices.
 
 ---
 
