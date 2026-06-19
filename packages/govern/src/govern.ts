@@ -14,7 +14,7 @@ import { program } from 'commander';
 
 import { runInit } from './cmd/init.js';
 import { runAudit } from './cmd/audit.js';
-import { runRun, type RunOutcome } from './cmd/run.js';
+import { runRun, runAck, type RunOutcome } from './cmd/run.js';
 
 program
   .name('govern')
@@ -94,10 +94,11 @@ program
 program
   .command('run <contract-path>')
   .description('Execute a loop under guards + verifiers (worktree-isolated).')
-  .action(async (contractPath: string) => {
+  .option('-m, --maker <provider>', 'maker adapter: claude | codex (defaults to contract.maker.provider)')
+  .action(async (contractPath: string, opts: { maker?: string }) => {
     let outcome: RunOutcome;
     try {
-      outcome = await runRun(contractPath);
+      outcome = await runRun(contractPath, opts.maker !== undefined ? { maker: opts.maker } : {});
     } catch (err) {
       console.error(`govern run: aborted — ${(err as Error).message}`);
       process.exit(1);
@@ -121,6 +122,42 @@ program
         process.exit(1);
       default: {
         // Exhaustiveness guard — every RunOutcome kind is handled above.
+        const _exhaustive: never = outcome;
+        void _exhaustive;
+        process.exit(1);
+      }
+    }
+  });
+
+// ---------------------------------------------------------------------------
+// ack — human-ack a paused (AwaitingHuman) run.
+// ---------------------------------------------------------------------------
+program
+  .command('ack <contract-path> <decision>')
+  .description('Human-ack a paused run: reject (abort + clean worktree) | approve (accept diff).')
+  .action((contractPath: string, decision: string) => {
+    let outcome: RunOutcome;
+    try {
+      outcome = runAck(contractPath, decision as 'reject' | 'approve' | 'resume');
+    } catch (err) {
+      console.error(`govern ack: aborted — ${(err as Error).message}`);
+      process.exit(1);
+    }
+    switch (outcome.kind) {
+      case 'Done':
+        console.log(
+          `govern ack: APPROVED — proof at ${outcome.proofPath} (${outcome.iterations} iteration(s), $${outcome.spentUsd.toFixed(4)} spent).`,
+        );
+        process.exit(0);
+      case 'Halted':
+        console.error(
+          `govern ack: ${outcome.reason} (${outcome.iterations} iteration(s), $${outcome.spentUsd.toFixed(4)} spent).`,
+        );
+        process.exit(3);
+      case 'Failed':
+        console.error(`govern ack: FAILED — ${outcome.reason}`);
+        process.exit(1);
+      default: {
         const _exhaustive: never = outcome;
         void _exhaustive;
         process.exit(1);

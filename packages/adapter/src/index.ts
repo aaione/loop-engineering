@@ -9,6 +9,9 @@
 import { z } from 'zod';
 import { CapabilityKeySchema, CapabilityLevelSchema, CAPABILITY_LEVEL_RANK } from '@governor/contract';
 
+export { estimateCost, PRICE_TABLE } from './pricing.js';
+export type { ModelPricing } from './pricing.js';
+
 export const CapabilityDescriptorSchema = z.object({
   headlessMode: CapabilityLevelSchema,
   /** Hook event names the runtime can intercept (Claude has 6, Cursor/Aider have none). */
@@ -29,6 +32,8 @@ export interface Usage {
   cache_creation_tokens?: number;
   /** True-bill cost; absent if the runtime only offers estimates. */
   cost_usd?: number;
+  /** Price-table estimate (public list prices), NOT invoiced true-bill — distinct from cost_usd; absent when unknown, never fabricated. */
+  estimated_cost_usd?: number;
 }
 
 export interface RunResult {

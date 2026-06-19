@@ -7,16 +7,21 @@
  *
  *   LOOP:
  *     1. runGuards(state, contract)        — 3 circuit breakers; trip => Halted
- *     2. maker: ClaudeAdapter.headless()   — produces a diff (untrusted)
+ *     2. maker: adapter.headless()         — produces a diff (untrusted)
  *     3. L1:  L1CmdVerifier.evaluate()     — exit code (un-gameable)
- *     4. L2:  heterogeneous judge (M0: inconclusive placeholder, or null in L1_ONLY)
+ *     4. L2:  L2JudgeVerifier.evaluate()   — heterogeneous judge (async; null in L1_ONLY)
  *     5. decide(l1, l2, mode)              — trust-gradient aggregator + ONLY evidence minter
  *     6. canStop(decision.evidence) && ok  => Done
  *        else applyTransition(IterDone)    — iteration/progress advanced, loop
  *
  * Trust gradient is absolute: L1 exit code > L2 judge > maker (the maker is not
- * even an input to `decide`). Cost is summed from the adapter's usage line and is
- * flagged UNCALIBRATED on stderr until GATE-B (true-bill) passes.
+ * even an input to `decide`). Cost is summed from the adapter usage line, preferring
+ * the runtime true-bill (cost_usd) and falling back to a price-table estimate
+ * (estimated_cost_usd). Each iteration's cost BASIS (true_bill | estimate | none) is
+ * tracked worst-case across the run, recorded as cost_basis on the stop_proof, and an
+ * UNCALIBRATED warning fires whenever the run touched any non-true-bill basis (GATE-B:
+ * vendor-invoice reconciliation is not yet wired, so even true_bill is runtime-reported,
+ * not invoice-settled).
  */
 import { execFileSync, type SpawnSyncReturns } from 'node:child_process';
 import * as crypto from 'node:crypto';
@@ -24,7 +29,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { stringify as stringifyToml, parse as parseToml, type JsonMap } from '@iarna/toml';
 
-import { parseContractFile, type LoopContract } from '@governor/contract';
+import { parseContractFile, auditContract, type LoopContract } from '@governor/contract';
 import {
   progressHash,
   transition,
@@ -36,9 +41,11 @@ import {
 import { runGuards } from '@governor/guards';
 import {
   L1CmdVerifier,
+  L2JudgeVerifier,
   buildStopProof,
   canStop,
   decide,
+  type CheckerRunner,
   type Decision,
   type L1RunRecord,
   type StopMode,
@@ -47,6 +54,8 @@ import {
 } from '@governor/verifier';
 import { satisfies, type RuntimeAdapter } from '@governor/adapter';
 import { ClaudeAdapter } from '@governor/adapter-claude';
+import { CodexAdapter } from '@governor/adapter-codex';
+import { defaultCheckerFromEnv } from '../checker.js';
 
 // ===========================================================================
 // git helpers — argv only, never shell string interpolation.
@@ -84,7 +93,73 @@ function addWorktree(repoRoot: string): { worktree: string; branch: string } {
   const worktree = path.join(repoRoot, '.govern', 'worktrees', branch);
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
   git(['worktree', 'add', '-b', branch, worktree, 'HEAD'], { cwd: repoRoot });
+  // A git worktree does NOT carry gitignored files, so node_modules is absent — yet an
+  // install-dependent L1 (e.g. `pnpm typecheck` in a pnpm monorepo) must run inside the
+  // worktree to verify the maker's diff. Without the deps it fails on missing modules,
+  // indistinguishable from a real diff failure, and the loop spins forever. Share the main
+  // repo's node_modules via a symlink (cheap, same filesystem under .govern/).
+  linkNodeModules(repoRoot, worktree);
   return { worktree, branch };
+}
+
+/**
+ * Best-effort: symlink the main repo's node_modules into the worktree. Skipped silently when
+ * the main repo has none (e.g. minimal test fixtures) or the link already exists / can't be
+ * created — a missing link surfaces as an ordinary L1 failure, never a Governor crash.
+ */
+function linkNodeModules(repoRoot: string, worktree: string): void {
+  const mainNm = path.join(repoRoot, 'node_modules');
+  const wtNm = path.join(worktree, 'node_modules');
+  try {
+    if (fs.existsSync(mainNm) && !fs.existsSync(wtNm)) {
+      fs.symlinkSync(mainNm, wtNm);
+    }
+  } catch (e) {
+    // Surface, don't silent-fail: if the link can't be created, install-dependent L1 cmds will
+    // fail on missing deps and the loop will spin — a debug line makes that root cause findable.
+    // Still best-effort (the L1 exit code is the real signal); no exit-semantics change.
+    console.error(
+      `govern run: note — node_modules link into worktree failed (${(e as Error).message}); install-dependent L1 may fail on missing deps`,
+    );
+  }
+}
+
+/**
+ * Fingerprint the worktree's node_modules (path tree + size + mtime). node_modules is gitignored,
+ * so changedFiles/gitDiff CANNOT see a maker patching the L1 toolchain to forge exit 0. This
+ * snapshot detects that drift. Returns null when there is no node_modules (test fixtures) so the
+ * caller skips the check. NB: size+mtime catches non-adversarial tamper; a maker that restores
+ * both defeats it (a hermetic/read-only toolchain is the complete fix — documented boundary).
+ */
+function nodeModulesFingerprint(worktree: string): string | null {
+  const nm = path.join(worktree, 'node_modules');
+  try {
+    if (!fs.statSync(nm).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const h = crypto.createHash('sha256');
+  const walk = (dir: string, rel: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      const childRel = rel + '/' + e.name;
+      try {
+        const st = fs.statSync(path.join(dir, e.name));
+        h.update(childRel + '|' + st.size + ':' + st.mtimeMs + ';');
+        if (e.isDirectory()) walk(path.join(dir, e.name), childRel);
+      } catch {
+        /* skip unreadable entry */
+      }
+    }
+  };
+  walk(nm, '/node_modules');
+  return h.digest('hex');
 }
 
 /** Remove a worktree and delete its branch. Best-effort; never throws. */
@@ -99,6 +174,84 @@ function removeWorktree(repoRoot: string, worktree: string, branch: string): voi
   } catch {
     /* swallow */
   }
+}
+
+/**
+ * The maker's REAL artifact: the code change in the worktree (git diff), NOT the adapter's
+ * stdout. claude emits a JSON envelope whose total_cost_usd/session_id churn every call —
+ * feeding that to progressHash would make the no-progress (spinning) detector see "progress"
+ * every iteration, and would hand the L2 judge the wrong artifact. The diff is the worktree's
+ * actual code delta vs HEAD. Empty string if the maker changed nothing.
+ */
+function gitDiff(worktree: string, baseSha: string): string {
+  // Diff vs the worktree's BRANCH BASE (the seed sha), NOT HEAD. An agentic maker can COMMIT
+  // its change (both adapters run with a bash tool), which would make `git diff HEAD` empty —
+  // blinding the no-progress detector (constant empty-diff hash), handing L2 an empty diff to
+  // pass, and emptying changedFiles. vs baseSha every maker change (committed or working) shows.
+  return git(['diff', baseSha, '--no-color'], { cwd: worktree });
+}
+
+/** Files the maker changed in the worktree vs the BRANCH BASE — committed, working-tree, AND
+ * untracked, rename-aware. This is the reward-hacking defense surface, so it must be complete:
+ * `git diff HEAD` misses untracked files AND maker commits; porcelain `slice(3)` misses renames
+ * (keeps the `old -> new` arrow) and quotes paths with spaces. We diff the base sha with
+ * --name-status -z (NUL-delimited, unquoted, rename yields BOTH ends) AND list untracked files. */
+function changedFiles(worktree: string, baseSha: string): string[] {
+  const files = new Set<string>();
+  // (a) tracked changes + commits since base, rename-aware (--name-status -z).
+  const diff = git(['diff', baseSha, '--name-status', '-z'], { cwd: worktree });
+  const parts = diff.split('\0');
+  let i = 0;
+  while (i < parts.length) {
+    const status = parts[i] ?? '';
+    const file = parts[i + 1] ?? '';
+    i += 2;
+    if (!file) continue;
+    files.add(file);
+    if (status.length > 0 && (status[0] === 'R' || status[0] === 'C')) {
+      // Rename/copy carries a SECOND path (the source) — a maker moving a forbidden file to a
+      // clean name is caught on BOTH ends, not just the destination.
+      const src = parts[i] ?? '';
+      if (src) files.add(src);
+      i += 1;
+    }
+  }
+  // (b) UNTRACKED new files (git diff misses these) — a maker adding a brand-new fake test.
+  const others = git(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: worktree });
+  for (const f of others.split('\0')) {
+    if (f) files.add(f);
+  }
+  return [...files];
+}
+
+/**
+ * Glob match for forbidden_paths enforcement: `**` matches any chars incl `/`, `*` matches a
+ * single path segment (no `/`), everything else is literal. Used to reject a maker diff that
+ * touches tests/CI/conventions — the runtime reward-hacking defense audit cannot provide.
+ */
+function globToRe(glob: string): RegExp {
+  let re = '^';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i] ?? ''; // i < length => defined; '' falls through to the literal branch
+    if (c === '*' && glob[i + 1] === '*') {
+      if (glob[i + 2] === '/') {
+        // **/ = zero or more leading directories (matches 'x' AND 'a/b/x'), so '**/.gitignore'
+        // catches a nested .gitignore AND the root one — closing the subdir bypass.
+        re += '(?:.*/)?';
+        i += 2;
+      } else {
+        re += '.*';
+        i++;
+      }
+    } else if (c === '*') {
+      re += '[^/]*';
+    } else if ('\\^$.+?()[]{}|'.includes(c)) {
+      re += '\\' + c;
+    } else {
+      re += c;
+    }
+  }
+  return new RegExp(re + '$');
 }
 
 // ===========================================================================
@@ -126,6 +279,63 @@ function writeFileAtomic(filePath: string, content: string): void {
 
 function writeStateAtomic(statePath: string, st: State): void {
   writeFileAtomic(statePath, stringifyToml(st as unknown as JsonMap));
+}
+
+/**
+ * Run lock — two concurrent `govern run` on the same repo share one STATE.toml path and would
+ * interleave atomic writes (last-writer-wins, silently losing transitions). Acquire an exclusive
+ * lock (pidfile under .govern) and REFUSE a second run (P5). A stale lock from a crashed run is
+ * detected (holder pid no longer alive) and taken over. Release only our own lock (pid match)
+ * so a refused run never deletes the holder's lock.
+ */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireRunLock(repoRoot: string): void {
+  const lockPath = path.join(repoRoot, '.govern', 'run.lock');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const pid = String(process.pid);
+  try {
+    fs.writeFileSync(lockPath, pid, { flag: 'wx' });
+    return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  // Lock exists — held by a live run, or stale from a crash?
+  let holderPid = NaN;
+  try {
+    holderPid = parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
+  } catch {
+    /* unreadable — treat as stale */
+  }
+  if (Number.isFinite(holderPid) && holderPid !== process.pid && isPidAlive(holderPid)) {
+    throw new Error(`another govern run is active (pid ${holderPid}); refusing to start`);
+  }
+  // Stale (holder dead) — take it over. Re-read AFTER writing to close the TOCTOU window: two
+  // runs that both saw stale race on the last write; the loser reads the winner's pid and REFUSES
+  // (P5 — never let two runs interleave STATE writes, which is exactly what this lock prevents).
+  fs.writeFileSync(lockPath, pid);
+  const winner = fs.readFileSync(lockPath, 'utf8').trim();
+  if (winner !== pid) {
+    throw new Error('another govern run took the lock concurrently; refusing to start');
+  }
+}
+
+function releaseRunLock(repoRoot: string): void {
+  const lockPath = path.join(repoRoot, '.govern', 'run.lock');
+  try {
+    const holderPid = parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
+    // Only release OUR lock — a run that was refused (never acquired) must not delete the holder's.
+    if (holderPid === process.pid) fs.unlinkSync(lockPath);
+  } catch {
+    /* already gone or unreadable — nothing to release */
+  }
 }
 
 /** Read STATE.toml; reconstruct null semantics for keys TOML dropped. */
@@ -192,16 +402,42 @@ function doTransition(statePath: string, st: State, event: Event): TransitionRes
   return result;
 }
 
+/**
+ * Pick the maker adapter by provider. 'codex'/'openai' => CodexAdapter; 'claude'/'anthropic'/
+ * undefined => ClaudeAdapter; anything else is refused (P5 — refuse, never silently degrade
+ * to claude). Activates contract.maker.provider (previously dead) and makes codex-only machines
+ * runnable.
+ */
+function selectMaker(provider: string | undefined): RuntimeAdapter {
+  if (provider === 'codex' || provider === 'openai') return new CodexAdapter();
+  if (provider === undefined || provider === 'claude' || provider === 'anthropic') {
+    return new ClaudeAdapter();
+  }
+  throw new Error(`unknown maker provider "${provider}" (expected claude | codex)`);
+}
+
 // ===========================================================================
 // The loop.
 // ===========================================================================
 
 export interface RunOptions {
   /**
-   * Inject the runtime adapter. Defaults to ClaudeAdapter. Tests pass a stub so the
-   * loop can be exercised end-to-end without the real `claude` CLI on PATH.
+   * Inject the runtime adapter. Defaults to selectMaker(maker ?? contract.maker.provider).
+   * Tests pass a stub so the loop can be exercised end-to-end without a real CLI on PATH.
    */
   adapter?: RuntimeAdapter;
+  /**
+   * Maker provider override ('claude' | 'codex'). Defaults to contract.maker.provider, then
+   * 'claude'. Activates contract.maker.provider (previously dead config) and lets a codex-only
+   * machine point the loop at codex — CodexAdapter was fully implemented but unreachable.
+   */
+  maker?: string;
+  /**
+   * Inject the L2 checker transport. When `done_when` requires L2, defaults to
+   * `defaultCheckerFromEnv()` (OPENAI_API_KEY). Tests inject a StubCheckerRunner so the
+   * L2 path runs deterministically without a live model.
+   */
+  checker?: CheckerRunner;
 }
 
 export type RunOutcome =
@@ -219,11 +455,22 @@ export async function runRun(
   contractPath: string,
   opts: RunOptions = {},
 ): Promise<RunOutcome> {
-  const adapter: RuntimeAdapter = opts.adapter ?? new ClaudeAdapter();
-
-  // --- (a) parse the contract + establish an isolated worktree off HEAD ---
+  // --- (a) parse the contract FIRST — adapter selection needs contract.maker.provider ---
   const contract: LoopContract = parseContractFile(contractPath);
   const repoRoot = path.resolve(path.dirname(contractPath));
+
+  // Static audit too — parseContractFile only checks zod shape. A contract failing audit
+  // (placeholder test_frozen_at, uncovered forbidden_paths at high blast radius, illegal
+  // done_when) must NOT execute and mint a stop_proof. Refuse (P5).
+  const auditErrors = auditContract(contract).issues.filter((i) => i.severity === 'error');
+  if (auditErrors.length > 0) {
+    return fail(`contract audit failed: ${auditErrors.map((i) => i.code).join(', ')}`);
+  }
+
+  // Select the maker adapter from --maker / contract.maker.provider (default claude). This
+  // activates contract.maker.provider (previously dead config) and lets codex-only machines
+  // run. P5: an unknown provider is refused (selectMaker throws) rather than degrading.
+  const adapter: RuntimeAdapter = opts.adapter ?? selectMaker(opts.maker ?? contract.maker.provider);
 
   // P5 — refuse rather than silently degrade. If the runtime can't meet the contract's
   // required capabilities, fail BEFORE touching the worktree. Never run a degraded loop:
@@ -234,8 +481,17 @@ export async function runRun(
 
   const sha = headSha(repoRoot);
   const { worktree, branch } = addWorktree(repoRoot);
+  // Acquire the run lock now (worktree already created, so finally's removeWorktree has a value):
+  // two concurrent `govern run` share one STATE.toml path and would interleave writes. Refuse the
+  // second (P5).
+  acquireRunLock(repoRoot);
+  // Snapshot node_modules to detect L1-toolchain tampering (gitignored, so changedFiles can't
+  // see a maker patching it). null when the worktree has no node_modules (test fixtures) — the
+  // drift check is then skipped.
+  const nmBaseline = nodeModulesFingerprint(worktree);
 
   let spentUsd = 0;
+  let costBasis: CostBasis | null = null;
   let iterations = 0;
   let suspiciousCount = 0;
   const calibrateWarned = { value: false };
@@ -262,6 +518,25 @@ export async function runRun(
     const requireL2 = contract.stop_conditions.done_when !== 'L1.all_pass';
     const mode: StopMode = requireL2 ? 'L1_AND_L2' : 'L1_ONLY';
 
+    // L2 judge (heterogeneous, async). Built once before the loop. P5 — refuse, never silently
+    // degrade: a contract that requires L2 must not run without a checker, or the strongest
+    // signal (L1) would silently converge on no L2 signal at all. Surface the misconfig loudly.
+    let l2Verifier: L2JudgeVerifier | undefined;
+    if (requireL2) {
+      const runner = opts.checker ?? defaultCheckerFromEnv();
+      if (!runner) {
+        return fail(
+          'L2 required by done_when but no checker configured (set OPENAI_API_KEY or inject opts.checker)',
+        );
+      }
+      l2Verifier = new L2JudgeVerifier({
+        id: 'L2',
+        model: contract.checker.model,
+        acceptanceCriteria: contract.verifiers.L2.acceptance_criteria,
+        runner,
+      });
+    }
+
     // eslint-disable-next-line no-constant-condition
     while (true) {
       // 1. Guards first. First trip wins (iteration -> no-progress -> budget).
@@ -285,9 +560,16 @@ export async function runRun(
       let diff = '';
       try {
         const run = await adapter.headless(prompt, worktree);
-        diff = run.stdout;
-        accumulateCost(run.usage, (usd, tokens) => {
+        // The maker's artifact is the WORKTREE CODE CHANGE, not adapter stdout. For claude the
+        // stdout is a JSON envelope whose cost/session fields churn every call; using it as the
+        // diff would fool the no-progress detector and hand L2 the wrong artifact. Use git diff.
+        diff = gitDiff(worktree, sha);
+        accumulateCost(run.usage, (usd, tokens, basis) => {
           spentUsd += usd;
+          // First observation seeds the basis; later ones merge worst-case. (Seeding from
+          // 'none' would be wrong — 'none' as an INITIAL value means "unobserved", not "a run
+          // that saw no cost signal", so it must not pollute the first real basis.)
+          costBasis = costBasis === null ? basis : worseBasis(costBasis, basis);
           state = {
             ...state,
             budget: {
@@ -296,8 +578,49 @@ export async function runRun(
               spent_tokens: state.budget.spent_tokens + tokens,
             },
           };
-          warnUncalibrated(calibrateWarned);
+          // Warn whenever this iteration was NOT a settled true-bill. 'none' (no cost signal
+          // at all) is the loudest case: the dollar breaker cannot fire, so silence is a trap.
+          if (basis !== 'true_bill') warnUncalibrated(calibrateWarned, basis);
         });
+        // Reward-hacking defense (P5): forbidden_paths is NOT advisory at runtime. A maker that
+        // touched tests/CI/conventions could rewrite the L1 gate to forge a pass. Reject the run
+        // if any changed file matches a forbidden glob — refuse, never silently degrade.
+        // Implicit forbidden (always enforced, beyond contract.constraints.forbidden_paths):
+        // the contract file itself (a maker must not rewrite its own rules mid-run) and .gitignore
+        // (a maker must not hide future additions from THIS very check). STATE.toml + .govern/ are
+        // gitignored and absent from the worktree so the maker cannot reach them, but the contract
+        // file and .gitignore are tracked and reachable.
+        const allForbidden = [
+          ...contract.constraints.forbidden_paths,
+          '**/.gitignore', // a nested .gitignore hides future additions too
+          '**/' + path.basename(contractPath), // contract in any subdir, not just repo root
+        ];
+        const forbiddenHit = changedFiles(worktree, sha).find((p) =>
+          allForbidden.some((pat) => globToRe(pat).test(p)),
+        );
+        if (forbiddenHit) {
+          doTransition(statePath, { ...state, halt_reason: 'forbidden_path' }, 'GuardTripped');
+          return {
+            kind: 'Halted',
+            reason: `forbidden_path: maker touched "${forbiddenHit}" (reward-hacking defense)`,
+            iterations,
+            spentUsd,
+          };
+        }
+        // node_modules is gitignored => changedFiles CANNOT see a maker patching the L1 toolchain
+        // (e.g. a tsc wrapper) to forge exit 0 — the sharpest trust-anchor reward-hack. Snapshot-
+        // detect drift and halt BEFORE L1 runs the forgery. (An adversarial maker that restores
+        // size+mtime still slips; fully closing that needs a hermetic/read-only toolchain — a
+        // documented boundary. This catches every non-adversarial tamper.)
+        if (nmBaseline !== null && nodeModulesFingerprint(worktree) !== nmBaseline) {
+          doTransition(statePath, { ...state, halt_reason: 'forbidden_path' }, 'GuardTripped');
+          return {
+            kind: 'Halted',
+            reason: 'node_modules modified mid-run (L1 toolchain tampering — reward-hacking defense)',
+            iterations,
+            spentUsd,
+          };
+        }
       } catch (e) {
         doTransition(statePath, state, 'FailFast');
         return {
@@ -312,6 +635,21 @@ export async function runRun(
       if (!enteredL2.ok) break;
       state = { ...state, status: enteredL2.next };
 
+      // Budget re-check AFTER the maker call. The loop-top runGuards check is inter-iteration:
+      // it sees spent=0 on iteration 1 and passes, but a single headless call can burn past
+      // the per-run cap (a claude maker run is ~$3 in one shot). Without this, that single-call
+      // overrun would escape to Done (L1 pass) before the next iteration's guard could trip.
+      // Halt here, before L1/decide can mint a stop — a cost overrun must never buy a Done.
+      if (state.budget.spent_usd >= state.budget.cap_usd) {
+        doTransition(statePath, { ...state, halt_reason: 'budget_exceeded' }, 'GuardTripped');
+        return {
+          kind: 'Halted',
+          reason: 'budget_exceeded: single-iteration cost overrun',
+          iterations,
+          spentUsd,
+        };
+      }
+
       // 3. L1 — deterministic, non-gameable. Exit code is the signal.
       const verifierCtx: VerifierContext = { diff, worktree, contract_ref: sha };
       const l1Verifier = new L1CmdVerifier({
@@ -321,9 +659,10 @@ export async function runRun(
       });
       const l1 = l1Verifier.evaluate(verifierCtx);
 
-      // 4. L2 — heterogeneous judge. Null in L1_ONLY mode; otherwise the M0
-      //    placeholder (transient inconclusive) blocks stopping on L2's say-so.
-      const l2: VerifierVerdict | null = requireL2 ? placeholderL2(contract) : null;
+      // 4. L2 — heterogeneous judge. Null in L1_ONLY mode; otherwise the live judge
+      //    evaluates the diff against the acceptance criteria (independent context).
+      //    Checker output is UNTRUSTED: L2JudgeVerifier parses it + computes reasoning_hash.
+      const l2: VerifierVerdict | null = requireL2 ? await l2Verifier!.evaluate(verifierCtx) : null;
 
       // 5. decide — the deterministic aggregator AND the ONLY evidence minter.
       const decision = decide(l1, l2, mode);
@@ -345,12 +684,29 @@ export async function runRun(
         // proof on disk is exactly the "claim, not proof" the thesis forbids — so the
         // proof (atomically written) must land before the terminal CanStop transition.
         // If writeStopProof throws (disk full / EACCES), STATE stays non-terminal.
+        // Build the L2 summary for the proof. In L1_ONLY there is no judge; null => the
+        // 'none' placeholder. Otherwise record the model, the mapped verdict, and the
+        // governor-computed reasoning hash (lastReasoningHash is undefined only on inconclusive).
+        const l2Proof = requireL2
+          ? {
+              judge_model: contract.checker.model,
+              verdict:
+                l2!.kind === 'pass'
+                  ? ('pass' as const)
+                  : l2!.kind === 'fail'
+                    ? ('fail' as const)
+                    : ('inconclusive' as const),
+              reasoning_hash: l2Verifier!.lastReasoningHash ?? '',
+            }
+          : null;
         const proofPath = writeStopProof(repoRoot, state.run_id, {
           l1Record,
+          l2: l2Proof,
           decision,
           suspiciousCount,
           progressUnchanged: state.work_state.no_progress_streak,
           dollarSpent: spentUsd,
+          costBasis: costBasis ?? 'none',
         });
         const stopped = doTransition(statePath, state, 'CanStop');
         if (!stopped.ok) break;
@@ -364,7 +720,8 @@ export async function runRun(
         if (req.ok) state = { ...state, status: req.next };
         return {
           kind: 'Halted',
-          reason: 'l1_l2_disagree: suspicious (L1 fail ∧ L2 pass); awaiting human',
+          reason:
+            'l1_l2_disagree: suspicious (L1 fail ∧ L2 pass); paused AwaitingHuman — review the worktree, then `govern ack <contract> reject|approve`',
           iterations,
           spentUsd,
         };
@@ -392,8 +749,95 @@ export async function runRun(
 
     return { kind: 'Halted', reason: 'loop exited without resolution', iterations, spentUsd };
   } finally {
-    removeWorktree(repoRoot, worktree, branch);
+    // A run paused for human review (AwaitingHuman) KEEPS its worktree so the operator can inspect
+    // the diff and `govern ack`. Every other outcome cleans up. (Release the run lock either way —
+    // the ack is a separate invocation.)
+    if (state.status !== 'AwaitingHuman') {
+      removeWorktree(repoRoot, worktree, branch);
+    }
+    releaseRunLock(repoRoot);
   }
+}
+
+export type AckDecision = 'reject' | 'approve' | 'resume';
+
+/**
+ * Human-ack a paused (AwaitingHuman) run — closes the pause-and-review loop that was previously a
+ * dead end (worktree deleted in finally, no ack CLI, HumanAck events undrivable).
+ *   reject  -> HumanAckReject -> Halted, worktree removed (operator aborts).
+ *   approve -> HumanAckApprove -> Done, with an operator-approved proof (human-gate override of
+ *             the L1/L2 disagreement; the maker still never mints evidence — this is an operator
+ *             decision, recorded as such on the proof). Proof-before-Done preserved.
+ *   resume  -> not yet wired (needs a runRun resume mode that re-enters the loop on the KEPT
+ *             worktree). The worktree is preserved either way so reject/approve stay usable.
+ */
+export function runAck(contractPath: string, decision: AckDecision): RunOutcome {
+  const repoRoot = path.resolve(path.dirname(contractPath));
+  const statePath = path.join(repoRoot, 'STATE.toml');
+  if (!fs.existsSync(statePath)) {
+    return fail('cannot ack: no STATE.toml (no run to ack)');
+  }
+  // Tolerant read: TOML drops null keys on stringify, so a strict StateSchema.parse (FsStateStore)
+  // fails on the round-tripped STATE. Use the same normalize path `govern run` uses, with a dummy
+  // fallback (real values come from STATE; the fallback only reconstructs dropped null fields).
+  const contract = parseContractFile(contractPath);
+  const fallback = seedState(contract, '0000000000000000000000000000000000000000', '/dummy');
+  let state: State;
+  try {
+    state = readState(statePath, fallback);
+  } catch (e) {
+    return fail(`cannot ack: STATE unreadable (${(e as Error).message})`);
+  }
+  if (state.status !== 'AwaitingHuman') {
+    return fail(`cannot ack: run status is ${state.status}, not AwaitingHuman`);
+  }
+
+  if (decision === 'reject') {
+    const r = doTransition(statePath, state, 'HumanAckReject');
+    if (!r.ok) return fail(`ack reject illegal transition from ${r.from}`);
+    removeWorktree(repoRoot, state.worktree, path.basename(state.worktree));
+    return {
+      kind: 'Halted',
+      reason: 'human rejected the run; worktree removed',
+      iterations: state.iteration.current,
+      spentUsd: state.budget.spent_usd,
+    };
+  }
+
+  if (decision === 'approve') {
+    // Operator override (human gate) — materialize the proof BEFORE the terminal Done transition.
+    const proofPath = path.join(repoRoot, '.govern', `stop-proof-${state.run_id}.json`);
+    const proof = buildStopProof({
+      l1: {
+        verifier_id: 'human-ack',
+        exit_code: 0,
+        cmd: 'operator-approve (override of L1/L2 disagree)',
+        ran_at: new Date().toISOString(),
+      },
+      l2: { judge_model: 'human', verdict: 'pass', reasoning_hash: '' },
+      decision: { can_stop: true, suspicious: false },
+      suspicious_count: 0,
+      progress_unchanged_rounds: state.work_state.no_progress_streak,
+      dollar_spent: state.budget.spent_usd,
+      // ack does not add cost (no maker call); the prior run's basis is not tracked on STATE, so
+      // record 'none' for provenance rather than leaving dollar_spent unlabeled.
+      cost_basis: 'none',
+      evidence_bundle_path: proofPath,
+    });
+    writeFileAtomic(proofPath, JSON.stringify(proof, null, 2) + '\n');
+    const r = doTransition(statePath, state, 'HumanAckApprove');
+    if (!r.ok) return fail(`ack approve illegal transition from ${r.from}`);
+    return {
+      kind: 'Done',
+      iterations: state.iteration.current,
+      spentUsd: state.budget.spent_usd,
+      proofPath,
+    };
+  }
+
+  return fail(
+    'ack resume not yet implemented (needs a runRun resume mode); use reject or approve, or re-run',
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -419,19 +863,20 @@ function buildMakerPrompt(contract: LoopContract): string {
  * *proof*, not a *claim*. Written by the deterministic shell only — never by the model —
  * so the result is reconstructable and auditable after the run.
  *
- * `l2` is null at M0: the heterogeneous judge is not yet wired, so L1_ONLY is the only
- * path to Done. buildStopProof emits the `none` placeholder for it; wiring a real L2
- * (M1) passes a verdict object here instead.
+ * `l2` is null in L1_ONLY mode (buildStopProof emits the 'none' placeholder); otherwise it
+ * carries the live judge model + mapped verdict + governor-computed reasoning_hash.
  */
 function writeStopProof(
   repoRoot: string,
   runId: string,
   input: {
     l1Record: L1RunRecord;
+    l2: { judge_model: string; verdict: 'pass' | 'fail' | 'inconclusive'; reasoning_hash: string } | null;
     decision: Decision;
     suspiciousCount: number;
     progressUnchanged: number;
     dollarSpent: number;
+    costBasis: CostBasis;
   },
 ): string {
   const proofPath = path.join(repoRoot, '.govern', `stop-proof-${runId}.json`);
@@ -442,11 +887,12 @@ function writeStopProof(
       cmd: input.l1Record.cmd,
       ran_at: input.l1Record.ranAt,
     },
-    l2: null,
+    l2: input.l2,
     decision: input.decision,
     suspicious_count: input.suspiciousCount,
     progress_unchanged_rounds: input.progressUnchanged,
     dollar_spent: input.dollarSpent,
+    cost_basis: input.costBasis,
     evidence_bundle_path: proofPath,
   });
   // Atomic: temp + fsync + rename — a partial proof on crash would be a "Done claim
@@ -456,34 +902,71 @@ function writeStopProof(
 }
 
 /**
- * M0 L2 placeholder. Returns a transient inconclusive so `decide` cannot grant a
- * stop on L2's say-so (L1 must still pass). Used only in L1_AND_L2 mode.
+ * Cost-basis provenance — Invariant 4 (estimate vs true-bill: clearly labeled, never
+ * conflated). Ranks least-trustworthy-wins, so a run mixing sources is reported at the
+ * weakest basis it touched:
+ *   true_bill (0) — runtime reported a cost_usd field (most credible available signal; still
+ *                   NOT invoice-reconciled until GATE-B — e.g. a relay's total_cost_usd counts)
+ *   estimate  (1) — price-table estimated_cost_usd (public list prices, not an invoice)
+ *   none      (2) — no cost signal at all (usage absent, or present with neither cost field)
  */
-function placeholderL2(_contract: LoopContract): VerifierVerdict {
-  return {
-    kind: 'inconclusive',
-    reason: 'transient',
-    message: 'L2 heterogeneous judge not yet implemented (M0 placeholder)',
-  };
+type CostBasis = 'true_bill' | 'estimate' | 'none';
+const BASIS_RANK: Record<CostBasis, number> = { true_bill: 0, estimate: 1, none: 2 };
+function worseBasis(a: CostBasis, b: CostBasis): CostBasis {
+  return BASIS_RANK[a] >= BASIS_RANK[b] ? a : b;
 }
 
-/** Pull cost/tokens out of the adapter usage line; no-op if absent. */
+/**
+ * Pull cost/tokens out of the adapter usage line. ALWAYS invokes `apply` — even when the
+ * usage line is entirely absent (basis 'none') — so the caller can record that the budget
+ * breaker is uninstrumented. Returning silently on absent usage would leave spent_usd at 0
+ * forever and the dollar breaker would never trip: that silence is the exact trap this must
+ * surface. Basis: true-bill (cost_usd) preferred; else the estimate (estimated_cost_usd, a
+ * SEPARATE field, never conflated with the true-bill); else 'none'.
+ */
 function accumulateCost(
-  usage: { cost_usd?: number; input_tokens: number; output_tokens: number } | undefined,
-  apply: (usd: number, tokens: number) => void,
+  usage:
+    | {
+        cost_usd?: number;
+        estimated_cost_usd?: number;
+        input_tokens: number;
+        output_tokens: number;
+      }
+    | undefined,
+  apply: (usd: number, tokens: number, basis: CostBasis) => void,
 ): void {
-  if (!usage) return;
-  const usd = typeof usage.cost_usd === 'number' ? usage.cost_usd : 0;
-  const tokens = usage.input_tokens + usage.output_tokens;
-  apply(usd, tokens);
+  const tokens = usage ? usage.input_tokens + usage.output_tokens : 0;
+  if (usage && typeof usage.cost_usd === 'number' && usage.cost_usd > 0) {
+    // > 0 only: a runtime reporting cost_usd:0 (a relay self-report, or a genuine cache-hit
+    // zero) is indistinguishable, and trusting 0 as true_bill would silently disable the budget
+    // breaker. Fall through to estimate/none instead.
+    apply(usage.cost_usd, tokens, 'true_bill');
+    return;
+  }
+  if (usage && typeof usage.estimated_cost_usd === 'number') {
+    apply(usage.estimated_cost_usd, tokens, 'estimate');
+    return;
+  }
+  // No cost signal at all. Surface it — do NOT return silently. apply(0, ...) lets the
+  // caller record a 'none' basis and warn that the dollar breaker is a no-op this run.
+  apply(0, tokens, 'none');
 }
 
-/** Warn once that cost is uncalibrated (GATE-B pending). */
-function warnUncalibrated(warned: { value: boolean }): void {
+/**
+ * Warn once that cost is uncalibrated (GATE-B pending). Fired the first time an iteration's
+ * cost basis is not a settled true-bill — either an estimate (price-table) or 'none' (no cost
+ * signal, so the dollar breaker is a no-op). The caveat is also recorded durably as
+ * cost_basis on the stop_proof; this stderr line is the live signal.
+ */
+function warnUncalibrated(warned: { value: boolean }, basis: CostBasis): void {
   if (warned.value) return;
   warned.value = true;
+  const detail =
+    basis === 'none'
+      ? 'no cost signal at all (budget dollar-breaker is a no-op)'
+      : 'no runtime true-bill; summed from estimated_cost_usd (public list prices)';
   console.error(
-    'govern run: WARNING — cost is uncalibrated (summed from adapter usage, GATE-B true-bill not yet passed).',
+    `govern run: WARNING — cost is uncalibrated (${detail}). Recorded as cost_basis on the stop_proof; GATE-B (invoice reconciliation) not yet passed.`,
   );
 }
 

@@ -52,6 +52,7 @@ export const HaltReasonSchema = z.enum([
   'oscillation',
   'env_broken',
   'contract_ref_mismatch',
+  'forbidden_path',
 ]);
 export type HaltReason = z.infer<typeof HaltReasonSchema>;
 

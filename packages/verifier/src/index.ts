@@ -130,9 +130,11 @@ export function decide(
   const l1Pass = l1.kind === 'pass';
   const l2Pass = l2?.kind === 'pass';
 
-  // "Second optimist": L1 fails but L2 passes — only meaningful when L2 is required.
+  // "Second optimist": L1 fails but L2 passes — only meaningful when L2 is required. NOT a halt:
+  // the deterministic shell pauses for human review (AwaitingHuman) rather than auto-halting, so
+  // the operator can ack (reject/approve). Halting here would make pause-and-review a dead end.
   if (mode === 'L1_AND_L2' && !l1Pass && l2Pass) {
-    return { can_stop: false, suspicious: true, halt: 'l1_l2_disagree' };
+    return { can_stop: false, suspicious: true };
   }
 
   const can_stop = mode === 'L1_ONLY' ? l1Pass : l1Pass && l2Pass;
@@ -166,6 +168,16 @@ export const StopProofSchema = z.object({
   suspicious_count: z.number().int().min(0),
   progress_unchanged_rounds: z.number().int().min(0),
   dollar_spent: z.number().min(0),
+  /**
+   * Provenance of `dollar_spent` (Invariant 4 — estimate vs true-bill: clearly labeled, never
+   * conflated). Worst-case basis across the run:
+   *   true_bill — runtime reported a cost_usd field (most credible available signal; still NOT
+   *               invoice-reconciled until GATE-B — a relay's self-reported total_cost_usd counts)
+   *   estimate  — price-table estimated_cost_usd (public list prices, NOT an invoice)
+   *   none      — no cost signal (the budget dollar-breaker was a no-op)
+   * Optional, added after the v1 freeze, so pre-field proofs stay valid.
+   */
+  cost_basis: z.enum(['true_bill', 'estimate', 'none']).optional(),
   evidence_bundle_path: z.string(),
 });
 export type StopProof = z.infer<typeof StopProofSchema>;
@@ -185,6 +197,8 @@ export interface StopProofInput {
   suspicious_count: number;
   progress_unchanged_rounds: number;
   dollar_spent: number;
+  /** Cost provenance for dollar_spent. Optional — omitted proofs predate the field. */
+  cost_basis?: 'true_bill' | 'estimate' | 'none';
   evidence_bundle_path: string;
 }
 
@@ -193,7 +207,7 @@ export interface StopProofInput {
  * In L1_ONLY mode, `l2` may be null → emitted as a placeholder (`judge_model: 'none'`).
  */
 export function buildStopProof(input: StopProofInput): StopProof {
-  return {
+  const proof: StopProof = {
     schema_version: 1,
     can_stop: input.decision.can_stop,
     l1: input.l1,
@@ -203,6 +217,9 @@ export function buildStopProof(input: StopProofInput): StopProof {
     dollar_spent: input.dollar_spent,
     evidence_bundle_path: input.evidence_bundle_path,
   };
+  // exactOptionalPropertyTypes: assign conditionally so we never write `cost_basis: undefined`.
+  if (input.cost_basis !== undefined) proof.cost_basis = input.cost_basis;
+  return proof;
 }
 
 // ===========================================================================
@@ -211,3 +228,7 @@ export function buildStopProof(input: StopProofInput): StopProof {
 // ===========================================================================
 export { L1CmdVerifier } from './l1.js';
 export type { L1CmdVerifierConfig, L1RunRecord } from './l1.js';
+export { L2JudgeVerifier } from './l2.js';
+export type { L2JudgeConfig } from './l2.js';
+export { StubCheckerRunner } from './checker.js';
+export type { CheckerRunner, CheckerVerdict } from './checker.js';

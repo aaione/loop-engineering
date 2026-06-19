@@ -123,6 +123,9 @@ importers:
       '@governor/adapter-claude':
         specifier: workspace:*
         version: link:../adapter-claude
+      '@governor/adapter-codex':
+        specifier: workspace:*
+        version: link:../adapter-codex
       '@governor/contract':
         specifier: workspace:*
         version: link:../contract

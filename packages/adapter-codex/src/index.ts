@@ -22,6 +22,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { RuntimeAdapter, RunResult, CapabilityDescriptor, Usage } from '@governor/adapter';
+import { estimateCost } from '@governor/adapter';
 
 export const CODEX_CAPABILITIES: CapabilityDescriptor = {
   headlessMode: 'full',
@@ -64,6 +65,10 @@ function extractUsage(jsonl: string): Usage | undefined {
       // Codex reports cache-hit reads as cached_input_tokens.
       const cached = num(u.cached_input_tokens);
       if (cached !== undefined) usage.cache_read_tokens = cached;
+      // Price-table estimate (public list prices) — distinct from any true-bill; absent when the
+      // table has no entry for the model rather than fabricated.
+      const est = estimateCost(usage, 'codex');
+      if (est !== undefined) usage.estimated_cost_usd = est;
       last = usage;
     }
   }

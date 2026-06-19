@@ -18,21 +18,30 @@ import {
   type State,
 } from '@governor/state';
 import { runGuards, checkIteration, checkNoProgress, checkBudget } from '@governor/guards';
-import { decide, canStop, type VerifierVerdict } from '@governor/verifier';
+import {
+  decide,
+  canStop,
+  L2JudgeVerifier,
+  StubCheckerRunner,
+  type VerifierContext,
+  type VerifierVerdict,
+  type CheckerVerdict,
+} from '@governor/verifier';
 import { auditContract } from '@governor/contract';
-import { satisfies } from '@governor/adapter';
+import { estimateCost, PRICE_TABLE, satisfies } from '@governor/adapter';
 import { CLAUDE_CAPABILITIES } from '@governor/adapter-claude';
 import { CODEX_CAPABILITIES } from '@governor/adapter-codex';
 import { makeSampleState, SAMPLE_CONTRACT } from '@governor/testkit';
 import type { RuntimeAdapter } from '@governor/adapter';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
 // Direct source import via tsx — the loop entry is not a separate package export,
 // and importing the bundled CLI would trigger commander/process.exit. Source is the
 // only way to exercise runRun() in isolation.
-import { runRun } from '../packages/govern/src/cmd/run.js';
+import { runRun, runAck } from '../packages/govern/src/cmd/run.js';
+import { HttpCheckerRunner } from '../packages/govern/src/checker.js';
 
 // --- fixtures ---------------------------------------------------------------
 const PASS: VerifierVerdict = { kind: 'pass' };
@@ -162,7 +171,9 @@ test('decide: transient blocks stopping but does NOT halt', () => {
 test('decide: suspicious when L1 fails but L2 passes (second-optimist)', () => {
   const d = decide(FAIL, PASS, 'L1_AND_L2');
   assert.equal(d.suspicious, true);
-  assert.equal(d.halt, 'l1_l2_disagree');
+  // Not a halt — the deterministic shell PAUSES for human review (AwaitingHuman), it does not
+  // auto-halt; halting would make pause-and-review a dead end.
+  assert.equal(d.halt, undefined);
 });
 
 test('decide: a lone L1 pass does NOT stop in L1_AND_L2 mode', () => {
@@ -272,14 +283,33 @@ const STUB_ADAPTER: RuntimeAdapter = {
 function writeContract(repo: string, sha: string, l1Cmd: string, opts: {
   noProgressWindow: number;
   iterationCap: number;
+  /** When true, emit done_when requiring L2 (L1_AND_L2 mode) + worktree/subagent caps. */
+  requireL2?: boolean;
+  l2Acceptance?: string;
+  /** Per-run dollar cap. Defaults to 5. */
+  usd?: number;
+  /** forbidden_paths globs. Defaults to [] (advisory only unless the maker touches them). */
+  forbiddenPaths?: string[];
 }): string {
   const c = nodePath.join(repo, 'loop-contract.yaml');
+  const doneWhen = opts.requireL2
+    ? "'L1.all_pass AND L2.all_pass'"
+    : "'L1.all_pass'";
+  const requiredCaps = opts.requireL2
+    ? [
+        '    headlessMode: full',
+        '    worktree: full',
+        '    subagent: full',
+      ].join('\n')
+    : '    headlessMode: full';
   const yaml = [
     'goal:',
     '  natural_language: advance the stub goal',
     'constraints:',
     '  blast_radius: low',
-    '  forbidden_paths: []',
+    ...(opts.forbiddenPaths && opts.forbiddenPaths.length > 0
+      ? ['  forbidden_paths:', ...opts.forbiddenPaths.map((f) => `    - '${f}'`)]
+      : ['  forbidden_paths: []']),
     'maker:',
     '  model: stub',
     '  provider: test',
@@ -295,22 +325,22 @@ function writeContract(repo: string, sha: string, l1Cmd: string, opts: {
     `    test_frozen_at: '${sha}'`,
     '  L2:',
     '    model: stub',
-    '    acceptance_criteria: unused in L1_ONLY',
+    `    acceptance_criteria: '${opts.l2Acceptance ?? 'unused in L1_ONLY'}'`,
     'stop_conditions:',
-    "  done_when: 'L1.all_pass'",
+    `  done_when: ${doneWhen}`,
     '  halt_on:',
     '    - iteration_cap',
     '    - no_progress',
     '    - budget_exceeded',
     '    - env_broken',
     'budget:',
-    '  usd: 5',
+    `  usd: ${opts.usd ?? 5}`,
     `  iteration_cap: ${opts.iterationCap}`,
     `  no_progress_window: ${opts.noProgressWindow}`,
     'human_gate: false',
     'capabilities:',
     '  required:',
-    '    headlessMode: full',
+    requiredCaps,
     '',
   ].join('\n');
   writeFileSync(c, yaml, 'utf8');
@@ -352,5 +382,401 @@ test('run loop: constant diff + failing L1 -> Halted on no_progress', async () =
     assert.match(outcome.reason, /no_progress/);
   } finally {
     cleanup();
+  }
+});
+
+// =============================================================================
+// pricing — estimate layer (estimated_cost_usd, NEVER the true-bill). Longest-prefix
+// match against the public list-price table; unknown model => undefined (never fabricate).
+// =============================================================================
+test('pricing: estimateCost maps claude-sonnet-4-5 to the sonnet-4 input rate', () => {
+  // 1M input tokens @ claude-sonnet-4 input_per_1m, 0 output => the input rate exactly.
+  const est = estimateCost({ input_tokens: 1_000_000, output_tokens: 0 }, 'claude-sonnet-4-5');
+  assert.equal(est, PRICE_TABLE['claude-sonnet-4'].input_per_1m);
+});
+
+test('pricing: unknown model returns undefined (never fabricate billing)', () => {
+  // Invariant #4 — an unmatched model must not synthesize a cost. Governor leaves the
+  // estimate field absent rather than inventing one.
+  const est = estimateCost({ input_tokens: 1_000_000, output_tokens: 0 }, 'totally-unknown');
+  assert.equal(est, undefined);
+});
+
+// =============================================================================
+// L2JudgeVerifier + StubCheckerRunner — the heterogeneous judge path. Proves the
+// judge parses UNTRUSTED checker output into a VerifierVerdict and computes the
+// reasoning_hash itself (Invariant #3 — never trusts a checker-supplied hash).
+// =============================================================================
+function makeL2(preset: CheckerVerdict): L2JudgeVerifier {
+  return new L2JudgeVerifier({
+    id: 'L2',
+    model: 'stub',
+    acceptanceCriteria: 'diff satisfies the goal',
+    runner: new StubCheckerRunner(preset),
+  });
+}
+
+const JUDGE_CTX: VerifierContext = {
+  diff: 'x',
+  worktree: '/tmp/x',
+  contract_ref: 'sha',
+};
+
+test('L2 judge: pass preset => {kind:pass} + 16-hex deterministic reasoning_hash', async () => {
+  const l2 = makeL2({ verdict: 'pass', reasoning: 'looks good' });
+  const v = await l2.evaluate(JUDGE_CTX);
+  assert.equal(v.kind, 'pass');
+  assert.equal(l2.lastReasoningHash?.length, 16);
+  assert.match(l2.lastReasoningHash ?? '', /^[0-9a-f]{16}$/, 'must be 16 lowercase hex chars');
+  // Determinism: same reasoning => same governor-computed hash.
+  const again = makeL2({ verdict: 'pass', reasoning: 'looks good' });
+  await again.evaluate(JUDGE_CTX);
+  assert.equal(again.lastReasoningHash, l2.lastReasoningHash);
+});
+
+test('L2 judge: fail preset => {kind:fail, category:judge} with reasoning as reason', async () => {
+  const l2 = makeL2({ verdict: 'fail', reasoning: 'no tests' });
+  const v = await l2.evaluate(JUDGE_CTX);
+  assert.equal(v.kind, 'fail');
+  if (v.kind === 'fail') {
+    assert.equal(v.category, 'judge');
+    assert.equal(v.reason, 'no tests');
+  }
+});
+
+test('L2 judge: inconclusive env_broken is surfaced verbatim (Noor defense — halt, no retry)', async () => {
+  const l2 = makeL2({ verdict: 'inconclusive', reason: 'env_broken', message: 'no key' });
+  const v = await l2.evaluate(JUDGE_CTX);
+  assert.equal(v.kind, 'inconclusive');
+  if (v.kind === 'inconclusive') {
+    assert.equal(v.reason, 'env_broken');
+    assert.equal(v.message, 'no key');
+  }
+});
+
+test('L2 judge: inconclusive transient is surfaced verbatim (blocks stop, no halt)', async () => {
+  const l2 = makeL2({ verdict: 'inconclusive', reason: 'transient', message: 'timeout' });
+  const v = await l2.evaluate(JUDGE_CTX);
+  assert.equal(v.kind, 'inconclusive');
+  if (v.kind === 'inconclusive') {
+    assert.equal(v.reason, 'transient');
+    assert.equal(v.message, 'timeout');
+  }
+});
+
+// =============================================================================
+// decide integration — the aggregator merges parsed L1/L2 verdicts (mode explicit).
+// =============================================================================
+test('decide integration: pass/pass in L1_AND_L2 stops', () => {
+  assert.equal(decide({ kind: 'pass' }, { kind: 'pass' }, 'L1_AND_L2').can_stop, true);
+});
+
+test('decide integration: pass L1 + fail L2 in L1_AND_L2 does NOT stop', () => {
+  assert.equal(
+    decide({ kind: 'pass' }, { kind: 'fail', reason: 'x', category: 'judge' }, 'L1_AND_L2').can_stop,
+    false,
+  );
+});
+
+// =============================================================================
+// End-to-end L1_AND_L2 — the live judge path wired through runRun. done_when requires
+// L2; a stub checker preset {pass} + passing L1 must reach Done with a proof whose
+// l2 block records the real judge model, a 'pass' verdict, and a 16-char hash.
+// =============================================================================
+test('run loop: L1_AND_L2 with stub checker pass => Done + L2 proof block', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+      requireL2: true,
+      l2Acceptance: 'diff must pass',
+    });
+    const stubChecker = new StubCheckerRunner({ verdict: 'pass', reasoning: 'ok' });
+    const outcome = await runRun(contractPath, {
+      adapter: STUB_ADAPTER,
+      checker: stubChecker,
+    });
+    assert.equal(outcome.kind, 'Done', `expected Done, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind !== 'Done') return;
+    assert.ok(existsSync(outcome.proofPath), 'stop proof file must exist');
+    const proof = JSON.parse(readFileSync(outcome.proofPath, 'utf8'));
+    assert.notEqual(proof.l2.judge_model, 'none', 'L2 must be the live judge, not the L1_ONLY placeholder');
+    assert.equal(proof.l2.verdict, 'pass');
+    assert.equal(proof.l2.reasoning_hash.length, 16, 'reasoning_hash must be the 16-hex digest');
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// cost_basis provenance — the stop_proof must record whether dollar_spent is a settled
+// runtime true-bill, a price-table estimate, or absent (no cost signal). Invariant #4:
+// estimate vs true-bill clearly labeled, never conflated; and 'none' must NOT be silent —
+// with no usage line the dollar breaker is a no-op, so the proof must surface that fact
+// rather than leave dollar_spent=0 ambiguous.
+// =============================================================================
+function stubAdapterWithUsage(
+  usage: { input_tokens: number; output_tokens: number; cost_usd?: number; estimated_cost_usd?: number },
+): RuntimeAdapter {
+  return {
+    id: 'stub',
+    capabilities: () => CLAUDE_CAPABILITIES,
+    headless: async () => ({ exit_code: 0, stdout: 'STUB DIFF', stderr: '', usage }),
+  };
+}
+
+/** Run a passing-L1 L1_ONLY contract with `adapter`, assert Done, return the proof path. */
+async function runDoneProof(repo: string, sha: string, adapter: RuntimeAdapter): Promise<string> {
+  const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+  const out = await runRun(contractPath, { adapter });
+  assert.equal(out.kind, 'Done', `expected Done, got ${JSON.stringify(out)}`);
+  // The assert above fails the test if not Done; cast only satisfies the compiler.
+  return (out as { proofPath: string }).proofPath;
+}
+
+test('cost_basis: runtime cost_usd => true_bill recorded on the proof', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const proofPath = await runDoneProof(
+      repo,
+      sha,
+      stubAdapterWithUsage({ input_tokens: 100, output_tokens: 50, cost_usd: 0.42 }),
+    );
+    const proof = JSON.parse(readFileSync(proofPath, 'utf8'));
+    assert.equal(proof.cost_basis, 'true_bill');
+  } finally {
+    cleanup();
+  }
+});
+
+test('cost_basis: estimated_cost_usd with no true-bill => estimate recorded', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const proofPath = await runDoneProof(
+      repo,
+      sha,
+      stubAdapterWithUsage({ input_tokens: 100, output_tokens: 50, estimated_cost_usd: 0.13 }),
+    );
+    const proof = JSON.parse(readFileSync(proofPath, 'utf8'));
+    assert.equal(proof.cost_basis, 'estimate');
+  } finally {
+    cleanup();
+  }
+});
+
+test('cost_basis: absent usage line => none recorded (never silent, breaker is a no-op)', async () => {
+  // The must_fix case: no usage at all. The proof must record 'none' — and the run warns —
+  // rather than leaving dollar_spent=0 indistinguishable from a genuine zero-cost true-bill.
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const proofPath = await runDoneProof(repo, sha, STUB_ADAPTER);
+    const proof = JSON.parse(readFileSync(proofPath, 'utf8'));
+    assert.equal(proof.cost_basis, 'none');
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// worktree deps — a git worktree does not carry gitignored node_modules, so addWorktree
+// links the main repo's node_modules into the isolated worktree. Without it, an
+// install-dependent L1 (e.g. pnpm typecheck) fails on missing deps and spins the loop.
+// =============================================================================
+test('worktree: node_modules is shared so an install-dependent L1 resolves', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // Simulate a repo that has installed deps (gitignored => absent from a fresh worktree).
+    mkdirSync(nodePath.join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(nodePath.join(repo, 'node_modules', 'marker'), '');
+    // L1 passes iff the worktree has node_modules — i.e. addWorktree linked it across.
+    const contractPath = writeContract(repo, sha, 'test -e node_modules', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+    });
+    const outcome = await runRun(contractPath, { adapter: STUB_ADAPTER });
+    assert.equal(outcome.kind, 'Done', `expected Done, got ${JSON.stringify(outcome)}`);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// budget re-check — the loop-top guard is inter-iteration (sees spent=0 on iter 1), so a
+// single maker call that burns past the per-run cap would escape to Done unless budget is
+// re-checked after the maker call, before L1/decide. A cost overrun must never buy a Done.
+// =============================================================================
+test('budget: single-iteration cost overrun halts before Done (inter-iteration guard is too late)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // cap 0.1; the maker's single call reports cost_usd 0.5 — over cap in ONE shot. The loop-top
+    // guard sees spent=0 and passes; without the post-maker re-check L1=`true` would grant Done.
+    const contractPath = writeContract(repo, sha, 'true', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+      usd: 0.1,
+    });
+    const outcome = await runRun(contractPath, {
+      adapter: stubAdapterWithUsage({ input_tokens: 10, output_tokens: 5, cost_usd: 0.5 }),
+    });
+    assert.equal(outcome.kind, 'Halted', `expected Halted, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind !== 'Halted') return;
+    assert.match(outcome.reason, /budget_exceeded/);
+    assert.equal(outcome.spentUsd, 0.5);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// L1 secret-stripping — the trust anchor runs in a maker-writable worktree, so it must NOT
+// inherit OPENAI_API_KEY/ANTHROPIC_*/CI tokens (exfil + forged-exit-0 -> minted evidence).
+// =============================================================================
+test('L1: secret env stripped (OPENAI_API_KEY not inherited into the worktree)', async () => {
+  const prev = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'secret-should-not-leak';
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // L1 passes iff OPENAI_API_KEY is ABSENT from the L1 process env (sanitizedL1Env stripped it).
+    const contractPath = writeContract(repo, sha, 'test -z "${OPENAI_API_KEY:-}"', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+    });
+    const outcome = await runRun(contractPath, { adapter: STUB_ADAPTER });
+    assert.equal(outcome.kind, 'Done', `expected Done (env stripped), got ${JSON.stringify(outcome)}`);
+  } finally {
+    cleanup();
+    if (prev === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prev;
+  }
+});
+
+// =============================================================================
+// forbidden_paths runtime enforcement — NOT advisory. A maker touching tests/CI/conventions
+// could rewrite the L1 gate to forge a pass; reject the diff (incl. untracked new files).
+// =============================================================================
+test('forbidden_paths: maker touching a forbidden path halts (runtime reward-hacking defense)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+      forbiddenPaths: ['CHANGED.md'],
+    });
+    // Stub maker that WRITES a new forbidden file in the worktree (untracked — must still be caught).
+    const adapter: RuntimeAdapter = {
+      id: 'stub-writes',
+      capabilities: () => CLAUDE_CAPABILITIES,
+      headless: async (_p, wt) => {
+        writeFileSync(nodePath.join(wt, 'CHANGED.md'), 'maker touched the test gate\n');
+        return { exit_code: 0, stdout: 'NOISE-ENVELOPE', stderr: '' };
+      },
+    };
+    const outcome = await runRun(contractPath, { adapter });
+    assert.equal(outcome.kind, 'Halted', `expected Halted, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind !== 'Halted') return;
+    assert.match(outcome.reason, /forbidden_path/);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// maker selection (--maker / contract.maker.provider) — CodexAdapter is now reachable;
+// an unknown provider is REFUSED (P5) rather than silently degrading to claude.
+// =============================================================================
+test('maker: unknown provider is refused (P5 — never silently degrade to claude)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    await assert.rejects(runRun(contractPath, { maker: 'cursor' }), /unknown maker provider/);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// ack — pause-and-review loop closure. A suspicious (L1 fail ∧ L2 pass) run pauses in
+// AwaitingHuman WITH its worktree kept; the operator acks (reject aborts+cleans, approve accepts).
+// =============================================================================
+test('ack: reject aborts an AwaitingHuman run and removes the worktree', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // L1 cmd `false` => L1 fail; stub checker pass => L2 pass; L1_AND_L2 => suspicious => AwaitingHuman.
+    const contractPath = writeContract(repo, sha, 'false', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+      requireL2: true,
+      l2Acceptance: 'diff ok',
+    });
+    const checker = new StubCheckerRunner({ verdict: 'pass', reasoning: 'ok' });
+    const run = await runRun(contractPath, { adapter: STUB_ADAPTER, checker });
+    assert.equal(run.kind, 'Halted');
+    if (run.kind !== 'Halted') return;
+    assert.match(run.reason, /AwaitingHuman/);
+    const ack = runAck(contractPath, 'reject');
+    assert.equal(ack.kind, 'Halted');
+    if (ack.kind !== 'Halted') return;
+    assert.match(ack.reason, /rejected/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('ack: approve accepts an AwaitingHuman run => Done + operator-approved proof', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'false', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+      requireL2: true,
+      l2Acceptance: 'diff ok',
+    });
+    const checker = new StubCheckerRunner({ verdict: 'pass', reasoning: 'ok' });
+    await runRun(contractPath, { adapter: STUB_ADAPTER, checker }); // -> AwaitingHuman, worktree kept
+    const ack = runAck(contractPath, 'approve');
+    assert.equal(ack.kind, 'Done', `expected Done, got ${JSON.stringify(ack)}`);
+    if (ack.kind !== 'Done') return;
+    assert.ok(existsSync(ack.proofPath), 'operator-approved proof must exist');
+    const proof = JSON.parse(readFileSync(ack.proofPath, 'utf8'));
+    assert.equal(proof.l1.verifier_id, 'human-ack');
+    assert.equal(proof.l2.judge_model, 'human');
+    assert.equal(proof.can_stop, true);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// HttpCheckerRunner — the concrete L2 transport. Its error classification maps directly to the
+// Noor invariant (env_broken halts+no-retry vs transient blocks-stop). Mock global fetch.
+// =============================================================================
+test('HttpCheckerRunner: 200 + valid JSON verdict => pass', async () => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"verdict":"pass","reasoning":"ok"}' } }] }),
+      { status: 200 },
+    )) as typeof globalThis.fetch;
+  try {
+    const r = new HttpCheckerRunner({ apiKey: 'k', defaultModel: 'm' });
+    const v = await r.judge({ model: 'm', diff: 'x', acceptanceCriteria: 'y' });
+    assert.equal(v.verdict, 'pass');
+    if (v.verdict === 'pass') assert.equal(v.reasoning, 'ok');
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+test('HttpCheckerRunner: 401 => inconclusive env_broken (Noor — halt, never retry)', async () => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('unauthorized', { status: 401 })) as typeof globalThis.fetch;
+  try {
+    const r = new HttpCheckerRunner({ apiKey: 'bad', defaultModel: 'm' });
+    const v = await r.judge({ model: 'm', diff: 'x', acceptanceCriteria: 'y' });
+    assert.equal(v.verdict, 'inconclusive');
+    if (v.verdict === 'inconclusive') assert.equal(v.reason, 'env_broken');
+  } finally {
+    globalThis.fetch = orig;
   }
 });

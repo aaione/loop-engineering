@@ -16,6 +16,7 @@
   "dependencies": {
     "@governor/adapter": "workspace:*",
     "@governor/adapter-claude": "workspace:*",
+    "@governor/adapter-codex": "workspace:*",
     "@governor/contract": "workspace:*",
     "@governor/guards": "workspace:*",
     "@governor/state": "workspace:*",

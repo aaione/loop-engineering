@@ -11,7 +11,7 @@ export type GuardVerdict =
   | { tripped: false }
   | { tripped: true; reason: HaltReason; detail: string };
 
-export type GuardId = 'iteration' | 'no_progress' | 'budget';
+export type GuardId = 'iteration' | 'no_progress' | 'budget' | 'global_daily_ceiling';
 
 export interface Guard {
   readonly id: GuardId;
@@ -52,10 +52,26 @@ export function checkBudget(state: State, _contract: LoopContract): GuardVerdict
   return { tripped: false };
 }
 
+export function checkGlobalDailyCeiling(state: State, contract: LoopContract): GuardVerdict {
+  const ceiling = contract.budget.global_daily_ceiling_usd;
+  // Per-run approximation: a single run breaching the account daily ceiling halts. True
+  // account-level enforcement (sum across concurrent runs) needs a shared store — documented
+  // boundary; this still caps any one run from blowing past the declared daily ceiling.
+  if (ceiling !== undefined && state.budget.spent_usd >= ceiling) {
+    return {
+      tripped: true,
+      reason: 'global_daily_ceiling',
+      detail: `spent $${state.budget.spent_usd.toFixed(2)} >= daily ceiling $${ceiling.toFixed(2)}`,
+    };
+  }
+  return { tripped: false };
+}
+
 export const ALL_GUARDS: Guard[] = [
   { id: 'iteration', check: checkIteration },
   { id: 'no_progress', check: checkNoProgress },
   { id: 'budget', check: checkBudget },
+  { id: 'global_daily_ceiling', check: checkGlobalDailyCeiling },
 ];
 
 /** Run all guards; the first trip wins in deterministic order. */

@@ -74,6 +74,29 @@ interface L1RunResult {
   timedOut: boolean;
 }
 
+/** Secret-shaped env var names L1 must NEVER inherit into the maker-writable worktree.
+ * Matches SECRET/TOKEN/PASSWORD/CREDENTIAL, the big vendor prefixes, AWS, and `*_KEY`. */
+const L1_SECRET_ENV_RE =
+  /(SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ANTHROPIC|OPENAI|GITHUB|GITLAB|AWS|NODE_AUTH|DATABASE_URL|_DSN|_CONNECTION|_KEY$)/i;
+
+/**
+ * Build a secret-stripped env for L1. L1 is the trust anchor and runs in a maker-writable
+ * worktree: if the cmd executes maker code (or a hijacked binary), the full process.env —
+ * OPENAI_API_KEY, ANTHROPIC_*, CI tokens — would be exfiltrable, and a forged exit 0 would
+ * mint VerifierEvidence (defeating the whole trust gradient). Keep PATH/HOME/locale/pnpm+node
+ * basics so the cmd still runs; drop anything secret-shaped. P5: if a needed var is stripped,
+ * L1 fails loudly, never silently degrades.
+ */
+function sanitizedL1Env(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (L1_SECRET_ENV_RE.test(k)) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
 /**
  * Run `cmd` via `sh -c` with `cwd` as the working directory, blocking until the
  * process exits or the timeout elapses. Throws on spawn failure (binary missing,
@@ -84,6 +107,7 @@ function runShellSync(cmd: string, cwd: string, timeoutMs: number): L1RunResult 
     cwd,
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: sanitizedL1Env(),
     timeout: timeoutMs,
     maxBuffer: 1024 * 1024,
     encoding: 'utf8',
