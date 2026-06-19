@@ -8,3 +8,5 @@ coverage/
 !.env.example
 *.log
 .playwright-mcp/
+.govern/
+STATE.toml
