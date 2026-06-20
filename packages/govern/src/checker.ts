@@ -77,8 +77,11 @@ export class HttpCheckerRunner implements CheckerRunner {
         signal: AbortSignal.timeout(CHECKER_TIMEOUT_MS),
       });
     } catch (e) {
-      // Network/timeout/abort — transient. Do not halt the loop on a flaky network.
-      return { verdict: 'inconclusive', reason: 'transient', message: `checker fetch failed: ${(e as Error).message}` };
+      // Network/timeout/abort — transient. Do not halt the loop on a flaky network. I3: use e.name,
+      // not e.message — Node's fetch error.message frequently embeds the request URL (e.g. an
+      // internal gateway), which would be carried verbatim into the VerifierVerdict and leak the
+      // endpoint. e.name keeps the diagnostic useful without splicing the URL.
+      return { verdict: 'inconclusive', reason: 'transient', message: `checker fetch failed (${(e as Error).name})` };
     }
 
     // 401/403 is a misconfig (bad/missing key), not a transient blip — env_broken halts and is not retried.
@@ -130,7 +133,13 @@ export function defaultCheckerFromEnv(): CheckerRunner | undefined {
   const key = process.env.OPENAI_API_KEY;
   if (!key) return undefined;
   const defaultModel = process.env.OPENAI_CHECKER_MODEL ?? 'gpt-4.1';
-  return new HttpCheckerRunner({ apiKey: key, defaultModel });
+  // L5: route the L2 judge through a self-hosted / air-gapped / proxy endpoint when set; omitted
+  // when unset so HttpCheckerRunner falls back to the public OpenAI default. (exactOptionalPropertyTypes:
+  // build opts conditionally so baseUrl is never assigned undefined.)
+  const baseUrl = process.env.OPENAI_BASE_URL;
+  const opts =
+    baseUrl !== undefined ? { apiKey: key, defaultModel, baseUrl } : { apiKey: key, defaultModel };
+  return new HttpCheckerRunner(opts);
 }
 
 // ---------------------------------------------------------------------------

@@ -55,19 +55,27 @@ function extractUsage(jsonl: string): Usage | undefined {
       continue; // a malformed line never aborts the whole parse
     }
     if (typeof evt !== 'object' || evt === null) continue;
-    const e = evt as { type?: string; usage?: Record<string, unknown> };
+    const e = evt as { type?: string; model?: string; usage?: Record<string, unknown> };
     if (e.type === 'turn.completed' && e.usage && typeof e.usage === 'object') {
       const u = e.usage;
       const input_tokens = num(u.input_tokens);
       const output_tokens = num(u.output_tokens);
       if (input_tokens === undefined || output_tokens === undefined) continue;
       const usage: Usage = { input_tokens, output_tokens };
+      // Codex/gpt-5 reasoning_output_tokens are billable at the OUTPUT rate and are NOT folded
+      // into output_tokens by the runtime — without this every codex run undercounts spend and
+      // the budget breaker trips late (runaway-cost risk on unattended codex runs).
+      const reasoning = num(u.reasoning_output_tokens);
+      if (reasoning !== undefined) usage.output_tokens = output_tokens + reasoning;
       // Codex reports cache-hit reads as cached_input_tokens.
       const cached = num(u.cached_input_tokens);
       if (cached !== undefined) usage.cache_read_tokens = cached;
       // Price-table estimate (public list prices) — distinct from any true-bill; absent when the
-      // table has no entry for the model rather than fabricated.
-      const est = estimateCost(usage, 'codex');
+      // table has no entry for the model rather than fabricated. Use the REAL model the event
+      // reports (longest-prefix match resolves a gpt-5-* id correctly) rather than a hardcoded
+      // 'codex', which would always collapse to the coarse codex entry and ignore cache pricing.
+      const model = typeof e.model === 'string' && e.model.length > 0 ? e.model : 'codex';
+      const est = estimateCost(usage, model);
       if (est !== undefined) usage.estimated_cost_usd = est;
       last = usage;
     }
@@ -76,7 +84,9 @@ function extractUsage(jsonl: string): Usage | undefined {
 }
 
 function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  // Tokens and cost are never negative; a relay/proxy emitting bogus negative usage must not
+  // perturb the cost math (would roll back spent_usd). Reject negatives outright.
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
 export class CodexAdapter implements RuntimeAdapter {

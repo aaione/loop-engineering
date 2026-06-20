@@ -65,6 +65,29 @@ export function progressHash(work_state: State['work_state'], diffHash: string):
 // make the write a single non-interruptible step.
 // ---------------------------------------------------------------------------
 
+/**
+ * Best-effort fsync of a directory after an atomic rename — durability of the new directory entry
+ * across a crash. Swallowed on platforms that can't fsync a directory; the rename stays atomic.
+ * (L2; mirrors run.ts's fsyncDir — both atomic-write impls must close this gap.)
+ */
+function fsyncDir(dir: string): void {
+  let dfd: number | undefined;
+  try {
+    dfd = fs.openSync(dir, 'r');
+    fs.fsyncSync(dfd);
+  } catch {
+    /* best-effort */
+  } finally {
+    if (dfd !== undefined) {
+      try {
+        fs.closeSync(dfd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 /** Serialize a State to TOML and durably replace the file at `statePath` via temp + fsync + rename. */
 function writeStateAtomic(statePath: string, state: State): void {
   const tmp = `${statePath}.tmp`;
@@ -84,6 +107,7 @@ function writeStateAtomic(statePath: string, state: State): void {
   // POSIX rename is atomic when both paths live on the same filesystem; the
   // sibling temp file guarantees this.
   fs.renameSync(tmp, statePath);
+  fsyncDir(dir);
 }
 
 // ---------------------------------------------------------------------------

@@ -31,7 +31,9 @@ export const CLAUDE_CAPABILITIES: CapabilityDescriptor = {
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 
 function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  // Tokens and cost are never negative; a relay/proxy emitting bogus negative usage must not
+  // perturb the cost math (would roll back spent_usd). Reject negatives outright.
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
 /** Shape of `claude -p --output-format json`'s stdout (only the fields we read). */

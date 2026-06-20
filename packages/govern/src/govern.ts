@@ -136,9 +136,15 @@ program
   .command('ack <contract-path> <decision>')
   .description('Human-ack a paused run: reject (abort + clean worktree) | approve (accept diff).')
   .action((contractPath: string, decision: string) => {
+    if (decision !== 'reject' && decision !== 'approve') {
+      console.error(
+        `govern ack: decision must be 'reject' or 'approve' (got '${decision}'); resume is not supported`,
+      );
+      process.exit(1);
+    }
     let outcome: RunOutcome;
     try {
-      outcome = runAck(contractPath, decision as 'reject' | 'approve' | 'resume');
+      outcome = runAck(contractPath, decision);
     } catch (err) {
       console.error(`govern ack: aborted — ${(err as Error).message}`);
       process.exit(1);

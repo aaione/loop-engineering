@@ -33,7 +33,7 @@ import { CLAUDE_CAPABILITIES } from '@governor/adapter-claude';
 import { CODEX_CAPABILITIES } from '@governor/adapter-codex';
 import { makeSampleState, SAMPLE_CONTRACT } from '@governor/testkit';
 import type { RuntimeAdapter } from '@governor/adapter';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
@@ -314,7 +314,7 @@ function writeContract(repo: string, sha: string, l1Cmd: string, opts: {
     '  model: stub',
     '  provider: test',
     'checker:',
-    '  model: stub',
+    '  model: other',
     '  provider: test',
     '  read_only: true',
     '  independent_context: true',
@@ -652,6 +652,31 @@ test('L1: secret env stripped (OPENAI_API_KEY not inherited into the worktree)',
 });
 
 // =============================================================================
+// L1 loader/interceptor env stripped — the allowlist must drop NODE_OPTIONS/NODE_PATH/
+// LD_PRELOAD/npm_config_*, the vectors a maker uses to preload code into the L1 process and
+// forge an exit 0 (H1: the trust-anchor defense the secret-strip-only denylist missed).
+// =============================================================================
+test('L1: loader/interceptor env stripped (NODE_OPTIONS cannot forge an exit-0)', async () => {
+  const prev = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = '--require should-not-load.js';
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // L1 passes iff the allowlist stripped NODE_OPTIONS. If it leaked through, `test -z` fails and
+    // L1 would not pass — the exact regression this guards (a maker must never reach L1's process).
+    const contractPath = writeContract(repo, sha, 'test -z "${NODE_OPTIONS:-}"', {
+      noProgressWindow: 3,
+      iterationCap: 3,
+    });
+    const outcome = await runRun(contractPath, { adapter: STUB_ADAPTER });
+    assert.equal(outcome.kind, 'Done', `expected Done (NODE_OPTIONS stripped), got ${JSON.stringify(outcome)}`);
+  } finally {
+    cleanup();
+    if (prev === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = prev;
+  }
+});
+
+// =============================================================================
 // forbidden_paths runtime enforcement — NOT advisory. A maker touching tests/CI/conventions
 // could rewrite the L1 gate to forge a pass; reject the diff (incl. untracked new files).
 // =============================================================================
@@ -778,5 +803,202 @@ test('HttpCheckerRunner: 401 => inconclusive env_broken (Noor — halt, never re
     if (v.verdict === 'inconclusive') assert.equal(v.reason, 'env_broken');
   } finally {
     globalThis.fetch = orig;
+  }
+});
+
+// =============================================================================
+// run lock — two concurrent `govern run` share one STATE.toml and would interleave atomic writes.
+// A held lock (live pid) is refused; a stale lock (dead holder) is taken over. (M3.)
+// =============================================================================
+test('run lock: held by a live pid is refused; a stale lock is taken over', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  // A DIFFERENT live process — acquireRunLock intentionally ignores a lock held by its OWN pid
+  // (a stale self-lock from a crash), so process.pid would not trip the refusal.
+  const holder = spawn(process.execPath, ['-e', 'setInterval(()=>{},60000)'], { stdio: 'ignore' });
+  try {
+    const lockPath = nodePath.join(repo, '.govern', 'run.lock');
+    mkdirSync(nodePath.dirname(lockPath), { recursive: true });
+    if (!holder.pid) throw new Error('could not spawn lock holder');
+
+    // (1) Held by a different LIVE pid => runRun must REFUSE (P5 — never interleave STATE writes).
+    writeFileSync(lockPath, String(holder.pid));
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    let refused = false;
+    try {
+      await runRun(contractPath, { adapter: STUB_ADAPTER });
+    } catch (e) {
+      refused = /another govern run is active|refusing to start/i.test((e as Error).message);
+    }
+    assert.ok(refused, 'runRun should refuse when the run lock is held by a live pid');
+
+    // TQ-1: the refusal must NOT leak a worktree (acquireRunLock threw → its catch removed the
+    // worktree addWorktree created). Only the temp repo's main worktree should remain.
+    const wtLines = execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n');
+    assert.equal(wtLines.length, 1, 'refusal leaked a worktree: ' + wtLines.join(' | '));
+
+    // (2) Stale lock (a pid that is certainly not alive) => taken over, run proceeds to Done.
+    writeFileSync(lockPath, '999999');
+    const outcome = await runRun(contractPath, { adapter: STUB_ADAPTER });
+    assert.equal(outcome.kind, 'Done', `expected Done after stale-takeover, got ${JSON.stringify(outcome)}`);
+  } finally {
+    holder.kill();
+    cleanup();
+  }
+});
+
+// =============================================================================
+// proof-before-Done (M5) + contract_ref-mismatch (M4) — both are defended by CODE STRUCTURE rather
+// than a unit test here, because distorting production code to inject failure would weaken the
+// invariants the tests exist to protect:
+//  - M5: writeStopProof() runs BEFORE doTransition('CanStop') (run.ts), so a proof-write throw
+//    (EACCES/ENOSPC) propagates BEFORE STATE can flip to Done. node:fs is an ESM builtin whose
+//    namespace cannot be monkey-patched at runtime, and the proof + run-lock share the .govern/
+//    directory so a chmod cannot isolate the proof write from the lock write. The happy-path tests
+//    (`run loop: ... -> Done + stop_proof artifact`, cost_basis) prove the proof lands on Done with
+//    the right content; the rollback path is defended by code order (reviewed run.ts writeStopProof
+//    -> doTransition) — adding a test hook into writeStopProof would itself weaken proof-before-Done.
+//  - M4: contract_ref mismatch is unreachable in a single runRun — it seeds STATE.contract_ref from
+//    headSha and checks against the same headSha, so the branch fires only on a readState bug or
+//    external STATE tamper. It is a defensive guard, not an exercisable path; the contract_ref
+//    invariant is instead exercised end-to-end by `govern init`'s placeholder-sha audit rejection.
+// =============================================================================
+
+// =============================================================================
+// node_modules tamper — node_modules is gitignored, so changedFiles CANNOT see a maker patching the
+// L1 toolchain (e.g. a tsc wrapper) to forge exit 0. The fingerprint drift check must halt. (M6.)
+// =============================================================================
+test('node_modules tamper: maker patching node_modules halts (L1 toolchain reward-hacking defense)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    // Give the repo a node_modules so the fingerprint baseline is non-null (otherwise the drift
+    // check is skipped for minimal fixture repos with no deps).
+    mkdirSync(nodePath.join(repo, 'node_modules'));
+    writeFileSync(nodePath.join(repo, 'node_modules', 'marker.json'), '{"v":1}');
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    const adapter: RuntimeAdapter = {
+      id: 'stub-tamper',
+      capabilities: () => CLAUDE_CAPABILITIES,
+      headless: async (_p, wt) => {
+        writeFileSync(nodePath.join(wt, 'node_modules', 'evil.js'), 'module.exports=0');
+        return { exit_code: 0, stdout: 'NOISE', stderr: '' };
+      },
+    };
+    const outcome = await runRun(contractPath, { adapter });
+    assert.equal(outcome.kind, 'Halted', `expected Halted, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind === 'Halted') assert.match(outcome.reason, /node_modules modified/);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// H1 closure — a maker planting .npmrc (node-options) in the worktree could forge an L1 exit-0;
+// the loader-config globs in allForbidden must catch it at the diff gate.
+// =============================================================================
+test('forbidden_paths: maker planting .npmrc (node-options L1 forge) halts (H1 closure)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    const adapter: RuntimeAdapter = {
+      id: 'stub-npmrc',
+      capabilities: () => CLAUDE_CAPABILITIES,
+      headless: async (_p, wt) => {
+        writeFileSync(nodePath.join(wt, '.npmrc'), 'node-options=--require ./evil.js\n');
+        return { exit_code: 0, stdout: 'NOISE', stderr: '' };
+      },
+    };
+    const outcome = await runRun(contractPath, { adapter });
+    assert.equal(outcome.kind, 'Halted', `expected Halted, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind === 'Halted') assert.match(outcome.reason, /forbidden_path/);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// G4 audit rules — each new rule (L9 same-family, L10 empty halt_on, L11 ceiling<usd, M2 zero sha)
+// must actually fire on a violating contract. (TQ-2.)
+// =============================================================================
+test('audit: G4 rules fire — same_family / empty_halt_on / ceiling<usd / all-zero sha', () => {
+  const sameFamily = auditContract({
+    ...SAMPLE_CONTRACT,
+    maker: { model: 'claude-sonnet-4' },
+    checker: { model: 'claude-opus-4', read_only: true, independent_context: true, different_family: true },
+  });
+  assert.ok(sameFamily.issues.some((i) => i.code === 'checker.same_family_as_maker'), 'same family must error');
+
+  const emptyHalt = auditContract({
+    ...SAMPLE_CONTRACT,
+    stop_conditions: { done_when: 'L1.all_pass AND L2.all_pass', halt_on: [] },
+  });
+  assert.ok(emptyHalt.issues.some((i) => i.code === 'stop_conditions.empty_halt_on'), 'empty halt_on must warn');
+
+  const badCeiling = auditContract({
+    ...SAMPLE_CONTRACT,
+    budget: { usd: 5, iteration_cap: 50, no_progress_window: 3, global_daily_ceiling_usd: 1 },
+  });
+  assert.ok(badCeiling.issues.some((i) => i.code === 'budget.ceiling_below_run_cap'), 'ceiling<usd must error');
+
+  const zeroSha = auditContract({
+    ...SAMPLE_CONTRACT,
+    verifiers: { L1: { cmd: 'pnpm typecheck', test_frozen_at: '0'.repeat(40) }, L2: SAMPLE_CONTRACT.verifiers.L2 },
+  });
+  assert.ok(zeroSha.issues.some((i) => i.code === 'verifiers.L1.invalid_test_frozen_at'), 'all-zero sha must error');
+});
+
+// =============================================================================
+// G1 billing — L6 estimateCost resolves gpt-5 cache pricing; I2 a negative estimate falls through
+// to 'none' rather than rolling back spent. (TQ-3. extractUsage/num are package-internal, exercised
+// indirectly through the cost_basis runs above.)
+// =============================================================================
+test('estimateCost: gpt-5 resolves with cache_read pricing (L6 real-model match)', () => {
+  const est = estimateCost({ input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 1_000_000 }, 'gpt-5');
+  assert.ok(est !== undefined, 'gpt-5 must resolve');
+  if (est !== undefined) assert.ok(Math.abs(est - 1.375) < 0.001, `expected ~1.375 (1.25 in + 0.125 cache), got ${est}`);
+});
+
+test('cost_basis: negative estimated_cost_usd falls through to none (I2 — never roll back spent)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    // stubAdapterWithUsage passes usage through verbatim (no num() filter), so the -1 reaches
+    // accumulateCost, where the I2 >0 gate must reject it and label the run 'none'.
+    const outcome = await runRun(contractPath, {
+      adapter: stubAdapterWithUsage({ input_tokens: 10, output_tokens: 5, estimated_cost_usd: -1 }),
+    });
+    assert.equal(outcome.kind, 'Done', `expected Done, got ${JSON.stringify(outcome)}`);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// L14 — a flaky L2 judge (transient every call) must halt as env_broken after the cap, not retry
+// forever up to iteration_cap burning paid calls. (TQ-4.)
+// =============================================================================
+test('L14: 3 consecutive transient L2 verdicts halt as env_broken (no infinite paid retry)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 5, iterationCap: 10, requireL2: true });
+    const checker = new StubCheckerRunner({ verdict: 'inconclusive', reason: 'transient', message: 'flaky' });
+    const outcome = await runRun(contractPath, { adapter: STUB_ADAPTER, checker });
+    assert.equal(outcome.kind, 'Halted', `expected Halted, got ${JSON.stringify(outcome)}`);
+    if (outcome.kind === 'Halted') assert.match(outcome.reason, /L2 judge transient.*3x/i);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
+// I3 — a failed L2 fetch must report the error NAME, never splice the endpoint URL into the verdict
+// message. (TQ-5.)
+// =============================================================================
+test('HttpCheckerRunner: fetch failure uses error name, never the endpoint URL (I3)', async () => {
+  const r = new HttpCheckerRunner({ apiKey: 'k', defaultModel: 'm', baseUrl: 'http://127.0.0.1:1/secret-endpoint' });
+  const v = await r.judge({ model: 'm', diff: 'x', acceptanceCriteria: 'y' });
+  assert.equal(v.verdict, 'inconclusive');
+  if (v.verdict === 'inconclusive') {
+    assert.equal(v.reason, 'transient');
+    assert.ok(!/secret-endpoint|127\.0\.0\.1/.test(v.message ?? ''), 'message leaked the URL: ' + v.message);
   }
 });

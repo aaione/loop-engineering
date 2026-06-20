@@ -6,6 +6,10 @@ import type { State } from '@governor/state';
 import type { RunResult } from '@governor/adapter';
 
 const ZERO_SHA = '0000000000000000000000000000000000000000';
+// A realistic NON-placeholder 40-hex sha so SAMPLE_CONTRACT audits CLEAN. auditContract rejects the
+// all-zero placeholder (M2) — a clean test/dogfood fixture must use a real-looking sha. ZERO_SHA is
+// kept for BASE_STATE.contract_ref only (irrelevant to audit).
+const REALISTIC_SHA = '0123456789abcdef0123456789abcdef01234567';
 
 /** A minimal, schema-valid loop-contract for tests and dogfooding. */
 export const SAMPLE_CONTRACT = {
@@ -19,7 +23,7 @@ export const SAMPLE_CONTRACT = {
     different_family: true as const,
   },
   verifiers: {
-    L1: { cmd: 'pytest -q && ruff check .', test_frozen_at: ZERO_SHA },
+    L1: { cmd: 'pytest -q && ruff check .', test_frozen_at: REALISTIC_SHA },
     L2: {
       model: 'gemini-2.x',
       acceptance_criteria: 'diff addresses the goal and adds no unrelated changes',

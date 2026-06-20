@@ -165,6 +165,8 @@ export type StaticIssue = {
 
 /** 40-char lowercase hex git sha matcher. */
 const GIT_SHA_RE = /^[0-9a-f]{40}$/;
+/** The init placeholder is 40 ZEROES — it matches GIT_SHA_RE, so audit must reject it separately (M2). */
+const PLACEHOLDER_SHA_RE = /^0{40}$/;
 
 /** Capability keys whose absence is commonly a misconfig worth flagging. */
 const RECOMMENDED_CAPABILITIES: CapabilityKey[] = ['worktree', 'headlessMode'];
@@ -246,12 +248,14 @@ export function auditContract(contract: unknown): { issues: StaticIssue[] } {
     });
   }
 
-  // (c) verifiers.L1.test_frozen_at must be a 40-char lowercase hex git sha.
+  // (c) verifiers.L1.test_frozen_at must be a REAL 40-char lowercase hex git sha. The init
+  // placeholder is 40 ZEROES — it passes the hex regex, so a separate reject is needed (M2):
+  // CLAUDE.md promises `govern audit` flags the placeholder as an error; without this it slipped.
   const frozenAt = c.verifiers?.L1?.test_frozen_at;
-  if (typeof frozenAt !== 'string' || !GIT_SHA_RE.test(frozenAt)) {
+  if (typeof frozenAt !== 'string' || !GIT_SHA_RE.test(frozenAt) || PLACEHOLDER_SHA_RE.test(frozenAt)) {
     issues.push({
       code: 'verifiers.L1.invalid_test_frozen_at',
-      message: 'test_frozen_at must be a 40-char git sha',
+      message: 'test_frozen_at must be a real 40-char git sha (all-zero placeholder rejected)',
       path: 'verifiers.L1.test_frozen_at',
       severity: 'error',
     });
@@ -281,6 +285,68 @@ export function auditContract(contract: unknown): { issues: StaticIssue[] } {
         });
       }
     }
+  }
+
+  // (f) L9: the checker MUST be a different model FAMILY than the maker — the entire point of L2 is
+  // a heterogeneous "second optimist". The schema only forces the different_family FLAG to read
+  // true; audit must verify the models actually differ. Compare the family prefix (first segment of
+  // the model id) so claude-sonnet vs claude-opus is caught as same-family, not just provider.
+  const makerModel = c.maker?.model;
+  const checkerModel = c.checker?.model;
+  if (typeof makerModel === 'string' && typeof checkerModel === 'string') {
+    const fam = (m: string): string => (m.split(/[-_/]/)[0] ?? '').toLowerCase();
+    const mf = fam(makerModel);
+    if (mf !== '' && mf === fam(checkerModel)) {
+      issues.push({
+        code: 'checker.same_family_as_maker',
+        message: `checker model "${checkerModel}" is the same family as maker "${makerModel}"; L2 must be heterogeneous`,
+        path: 'checker.model',
+        severity: 'error',
+      });
+    }
+  }
+
+  // (g) L10: halt_on is descriptive (guards fire unconditionally), but an empty array signals the
+  // author did not enumerate expected halt reasons — warn so it is a conscious choice, not an omission.
+  const haltOn = c.stop_conditions?.halt_on;
+  if (Array.isArray(haltOn) && haltOn.length === 0) {
+    issues.push({
+      code: 'stop_conditions.empty_halt_on',
+      message: 'halt_on is empty; guards still fire unconditionally, but enumerate expected halts for clarity',
+      path: 'stop_conditions.halt_on',
+      severity: 'warning',
+    });
+  }
+
+  // (h) L11: budget sanity. global_daily_ceiling_usd < per-run usd is a logical contradiction (a
+  // run cannot breach its own cap without breaching the ceiling). Warn on implausible caps so a
+  // typo (usd: 0.0001, or a ceiling copy-paste) is caught at audit, not at runaway time.
+  const usd = c.budget?.usd;
+  const ceiling = c.budget?.global_daily_ceiling_usd;
+  if (typeof usd === 'number' && typeof ceiling === 'number' && ceiling < usd) {
+    issues.push({
+      code: 'budget.ceiling_below_run_cap',
+      message: 'global_daily_ceiling_usd is below budget.usd (a run cannot breach its own cap without breaching the ceiling)',
+      path: 'budget.global_daily_ceiling_usd',
+      severity: 'error',
+    });
+  }
+  if (typeof usd === 'number' && usd < 0.01) {
+    issues.push({
+      code: 'budget.usd_implausibly_low',
+      message: 'budget.usd < $0.01 effectively disables the dollar breaker (a single true-bill clears it)',
+      path: 'budget.usd',
+      severity: 'warning',
+    });
+  }
+  const iterCap = c.budget?.iteration_cap;
+  if (typeof iterCap === 'number' && iterCap > 1000) {
+    issues.push({
+      code: 'budget.iteration_cap_implausibly_high',
+      message: 'iteration_cap > 1000 is implausibly high for an unattended loop',
+      path: 'budget.iteration_cap',
+      severity: 'warning',
+    });
   }
 
   return { issues };

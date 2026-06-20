@@ -88,7 +88,7 @@ function headSha(repoRoot: string): string {
  * Create an isolated git worktree at a fresh branch off HEAD.
  * Returns the worktree path. Caller MUST remove it in `finally`.
  */
-function addWorktree(repoRoot: string): { worktree: string; branch: string } {
+function addWorktree(repoRoot: string): { worktree: string; branch: string; depsResolved: boolean } {
   const branch = `govern/run-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const worktree = path.join(repoRoot, '.govern', 'worktrees', branch);
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
@@ -98,29 +98,32 @@ function addWorktree(repoRoot: string): { worktree: string; branch: string } {
   // worktree to verify the maker's diff. Without the deps it fails on missing modules,
   // indistinguishable from a real diff failure, and the loop spins forever. Share the main
   // repo's node_modules via a symlink (cheap, same filesystem under .govern/).
-  linkNodeModules(repoRoot, worktree);
-  return { worktree, branch };
+  const depsResolved = linkNodeModules(repoRoot, worktree);
+  return { worktree, branch, depsResolved };
 }
 
 /**
- * Best-effort: symlink the main repo's node_modules into the worktree. Skipped silently when
- * the main repo has none (e.g. minimal test fixtures) or the link already exists / can't be
- * created — a missing link surfaces as an ordinary L1 failure, never a Governor crash.
+ * Resolve the worktree's node_modules by symlinking the main repo's. Returns whether deps are
+ * RESOLVED (true) or genuinely unresolvable (false):
+ *   - main repo has no node_modules (test fixtures) -> true (nothing to resolve; not a failure)
+ *   - worktree already has node_modules            -> true
+ *   - symlink created                              -> true
+ *   - symlink FAILED while the main repo HAS deps  -> false (M8: caller refuses rather than let
+ *     install-dependent L1 fail mysteriously; cross-device / permission-denied are the usual cause)
  */
-function linkNodeModules(repoRoot: string, worktree: string): void {
+function linkNodeModules(repoRoot: string, worktree: string): boolean {
   const mainNm = path.join(repoRoot, 'node_modules');
   const wtNm = path.join(worktree, 'node_modules');
+  if (!fs.existsSync(mainNm)) return true; // no deps to share (minimal fixtures) — not a failure
+  if (fs.existsSync(wtNm)) return true; // already resolved
   try {
-    if (fs.existsSync(mainNm) && !fs.existsSync(wtNm)) {
-      fs.symlinkSync(mainNm, wtNm);
-    }
+    fs.symlinkSync(mainNm, wtNm);
+    return true;
   } catch (e) {
-    // Surface, don't silent-fail: if the link can't be created, install-dependent L1 cmds will
-    // fail on missing deps and the loop will spin — a debug line makes that root cause findable.
-    // Still best-effort (the L1 exit code is the real signal); no exit-semantics change.
     console.error(
-      `govern run: note — node_modules link into worktree failed (${(e as Error).message}); install-dependent L1 may fail on missing deps`,
+      `govern run: node_modules link into worktree failed (${(e as Error).message}) — refusing the run`,
     );
+    return false;
   }
 }
 
@@ -225,9 +228,12 @@ function changedFiles(worktree: string, baseSha: string): string[] {
 }
 
 /**
- * Glob match for forbidden_paths enforcement: `**` matches any chars incl `/`, `*` matches a
- * single path segment (no `/`), everything else is literal. Used to reject a maker diff that
- * touches tests/CI/conventions — the runtime reward-hacking defense audit cannot provide.
+ * Glob match for forbidden_paths enforcement. Implicit contract (I1): a single star matches one
+ * path segment (no slash); a double-star IMMEDIATELY followed by a slash matches zero or more
+ * leading directories; a bare double-star NOT followed by a slash matches any chars incl a slash
+ * (so authors should use the double-star-then-slash form for directory-spanning, not a bare
+ * double-star). Everything else is literal. Used to reject a maker diff that touches
+ * tests/CI/conventions — the runtime reward-hacking defense audit cannot provide.
  */
 function globToRe(glob: string): RegExp {
   let re = '^';
@@ -263,6 +269,30 @@ function globToRe(glob: string): RegExp {
  * Shared by STATE.toml and stop_proof — both are artifacts where a half-written file
  * on crash would corrupt the loop's truth. A proof-of-Done must never be partial.
  */
+/**
+ * Best-effort fsync of a directory after an atomic rename. POSIX guarantees the rename itself is
+ * atomic; the DURABILITY of the new directory entry across a crash needs a separate dir fsync.
+ * Swallowed on platforms that can't fsync a directory (Windows / some network FS) — atomicity is
+ * unaffected, only crash-durability of the entry is best-effort. (L2.)
+ */
+function fsyncDir(dir: string): void {
+  let dfd: number | undefined;
+  try {
+    dfd = fs.openSync(dir, 'r');
+    fs.fsyncSync(dfd);
+  } catch {
+    /* best-effort: rename is still atomic without dir fsync */
+  } finally {
+    if (dfd !== undefined) {
+      try {
+        fs.closeSync(dfd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -275,6 +305,7 @@ function writeFileAtomic(filePath: string, content: string): void {
     fs.closeSync(fd);
   }
   fs.renameSync(tmp, filePath);
+  fsyncDir(dir);
 }
 
 function writeStateAtomic(statePath: string, st: State): void {
@@ -480,34 +511,56 @@ export async function runRun(
   }
 
   const sha = headSha(repoRoot);
-  const { worktree, branch } = addWorktree(repoRoot);
-  // Acquire the run lock now (worktree already created, so finally's removeWorktree has a value):
-  // two concurrent `govern run` share one STATE.toml path and would interleave writes. Refuse the
-  // second (P5).
-  acquireRunLock(repoRoot);
-  // Snapshot node_modules to detect L1-toolchain tampering (gitignored, so changedFiles can't
-  // see a maker patching it). null when the worktree has no node_modules (test fixtures) — the
-  // drift check is then skipped.
-  const nmBaseline = nodeModulesFingerprint(worktree);
-
-  let spentUsd = 0;
-  let costBasis: CostBasis | null = null;
-  let iterations = 0;
-  let suspiciousCount = 0;
-  const calibrateWarned = { value: false };
-
-  const statePath = path.join(repoRoot, 'STATE.toml');
-  let state: State = seedState(contract, sha, worktree);
-
-  // Seed STATE.toml, then re-read through the tolerant path so `state` matches the
-  // TOML round-trip (nullable keys reconstructed), then enforce the contract_ref pin.
-  writeStateAtomic(statePath, state);
-  state = readState(statePath, state);
-  if (state.contract_ref !== sha) {
-    return fail(`contract_ref mismatch: state pinned to a different commit than HEAD ${sha}`);
-  }
-
+  const { worktree, branch, depsResolved } = addWorktree(repoRoot);
+  // Acquire the run lock. If it is held by a concurrent run, acquireRunLock throws — but addWorktree
+  // already created a worktree+branch, so clean them here rather than leak on the refusal path
+  // (TQ-1: the M3 refusal must not leave a dangling worktree). removeWorktree is best-effort;
+  // releaseRunLock is NOT called because acquireRunLock threw and we never acquired the lock.
   try {
+    acquireRunLock(repoRoot);
+  } catch (e) {
+    removeWorktree(repoRoot, worktree, branch);
+    throw e;
+  }
+  const statePath = path.join(repoRoot, 'STATE.toml');
+  // `state` is declared OUTSIDE `try` so the `finally` below can read state.status to decide
+  // whether to keep the worktree (AwaitingHuman) — a try-scoped declaration would hide it.
+  let state: State = seedState(contract, sha, worktree);
+  try {
+    // Refuse before the first iteration if the worktree's deps could not be resolved: a failed
+    // node_modules symlink (cross-device / permission) leaves install-dependent L1 commands
+    // missing deps, and the loop would spin on L1 failures with no root cause. (M8: previously
+    // this only logged and continued.) P5 — refuse, never silently degrade.
+    if (!depsResolved) {
+      return fail(
+        'node_modules could not be resolved for the worktree (symlink failed — cross-device or permission); refusing rather than let install-dependent L1 fail without a root cause',
+      );
+    }
+    // Snapshot node_modules to detect L1-toolchain tampering (gitignored, so changedFiles can't
+    // see a maker patching it). null when the worktree has no node_modules (test fixtures) — the
+    // drift check is then skipped.
+    const nmBaseline = nodeModulesFingerprint(worktree);
+
+    let spentUsd = 0;
+    let costBasis: CostBasis | null = null;
+    let iterations = 0;
+    let suspiciousCount = 0;
+    // L14: consecutive transient-L2 backstop. A flaky judge (network/5xx/parse) does not halt
+    // (only env_broken does), so without this cap the loop re-calls the PAID L2 endpoint every
+    // iteration up to iteration_cap. Halt as env_broken after N in a row — a judge that never
+    // resolves is a broken env, not a passing diff.
+    const MAX_CONSECUTIVE_TRANSIENT_L2 = 3;
+    let consecutiveTransientL2 = 0;
+    const calibrateWarned = { value: false };
+
+    // Seed STATE.toml, then re-read through the tolerant path so `state` matches the
+    // TOML round-trip (nullable keys reconstructed), then enforce the contract_ref pin.
+    writeStateAtomic(statePath, state);
+    state = readState(statePath, state);
+    if (state.contract_ref !== sha) {
+      return fail(`contract_ref mismatch: state pinned to a different commit than HEAD ${sha}`);
+    }
+
     const started = doTransition(statePath, state, 'StartRun');
     if (!started.ok) {
       return fail(`illegal StartRun transition from ${started.from}`);
@@ -594,6 +647,17 @@ export async function runRun(
           ...contract.constraints.forbidden_paths,
           '**/.gitignore', // a nested .gitignore hides future additions too
           '**/' + path.basename(contractPath), // contract in any subdir, not just repo root
+          // Loader/interceptor config a maker can plant in the worktree to forge an L1 exit-0 (H1
+          // closure): .npmrc/.pnpmrc/.yarnrc carry a `node-options` key that npm/pnpm/yarn translate
+          // into NODE_OPTIONS for the spawned node child (empirically verified to force exit 0 past a
+          // FAILING L1); .env can inject the same plus secrets. The L1 env allowlist cannot see
+          // file-based config, so block these at the diff gate. (Setting NODE_OPTIONS='' in the spawn
+          // env does NOT help — pnpm re-reads .npmrc and applies node-options itself; only the file
+          // block closes it. Same allowlist-not-denylist argument as L1_ENV_ALLOWLIST.)
+          '**/.npmrc',
+          '**/.pnpmrc',
+          '**/.yarnrc',
+          '**/.env',
         ];
         const forbiddenHit = changedFiles(worktree, sha).find((p) =>
           allForbidden.some((pat) => globToRe(pat).test(p)),
@@ -640,11 +704,19 @@ export async function runRun(
       // the per-run cap (a claude maker run is ~$3 in one shot). Without this, that single-call
       // overrun would escape to Done (L1 pass) before the next iteration's guard could trip.
       // Halt here, before L1/decide can mint a stop — a cost overrun must never buy a Done.
-      if (state.budget.spent_usd >= state.budget.cap_usd) {
-        doTransition(statePath, { ...state, halt_reason: 'budget_exceeded' }, 'GuardTripped');
+      // Cap OR global-daily-ceiling: a single headless call can overrun either. The loop-top
+      // runGuards re-checks both inter-iteration, but on iteration 1 spent=0 passes; without this
+      // post-maker check a one-shot call could buy a Done past EITHER limit. (L4: previously only
+      // cap_usd was tested here, so a single call could overrun the daily ceiling to Done.)
+      const dailyCeiling = contract.budget.global_daily_ceiling_usd;
+      const overCap = state.budget.spent_usd >= state.budget.cap_usd;
+      const overDaily = dailyCeiling !== undefined && state.budget.spent_usd >= dailyCeiling;
+      if (overCap || overDaily) {
+        const reason = overCap ? 'budget_exceeded' : 'global_daily_ceiling';
+        doTransition(statePath, { ...state, halt_reason: reason }, 'GuardTripped');
         return {
           kind: 'Halted',
-          reason: 'budget_exceeded: single-iteration cost overrun',
+          reason: `${reason}: single-iteration cost overrun`,
           iterations,
           spentUsd,
         };
@@ -663,6 +735,25 @@ export async function runRun(
       //    evaluates the diff against the acceptance criteria (independent context).
       //    Checker output is UNTRUSTED: L2JudgeVerifier parses it + computes reasoning_hash.
       const l2: VerifierVerdict | null = requireL2 ? await l2Verifier!.evaluate(verifierCtx) : null;
+
+      // L14: cap consecutive transient L2 verdicts (see MAX_CONSECUTIVE_TRANSIENT_L2). The L2 call's
+      // own token cost is NOT yet summed into spent_usd (the checker uses a raw fetch with no cost
+      // tracking — a documented gap); this bounded-retry halt is the backstop against burning the
+      // whole iteration_cap re-calling a flaky judge.
+      if (l2 !== null && l2.kind === 'inconclusive' && l2.reason === 'transient') {
+        consecutiveTransientL2 += 1;
+        if (consecutiveTransientL2 >= MAX_CONSECUTIVE_TRANSIENT_L2) {
+          doTransition(statePath, { ...state, halt_reason: 'env_broken' }, 'GuardTripped');
+          return {
+            kind: 'Halted',
+            reason: `env_broken: L2 judge transient ${consecutiveTransientL2}x in a row (flaky/broken endpoint, not a passing diff)`,
+            iterations,
+            spentUsd,
+          };
+        }
+      } else {
+        consecutiveTransientL2 = 0;
+      }
 
       // 5. decide — the deterministic aggregator AND the ONLY evidence minter.
       const decision = decide(l1, l2, mode);
@@ -759,17 +850,20 @@ export async function runRun(
   }
 }
 
-export type AckDecision = 'reject' | 'approve' | 'resume';
+// pause-and-review decisions an operator can take on an AwaitingHuman run. 'resume' (re-enter the
+// loop on the kept worktree) is intentionally NOT here: it is not implemented, and a typed entry
+// point that always fails is a false promise. HumanAckResume stays in the FSM as a reserved,
+// currently-undriven transition for a future resume mode.
+export type AckDecision = 'reject' | 'approve';
 
 /**
- * Human-ack a paused (AwaitingHuman) run — closes the pause-and-review loop that was previously a
- * dead end (worktree deleted in finally, no ack CLI, HumanAck events undrivable).
+ * Human-ack a paused (AwaitingHuman) run — closes the pause-and-review loop.
  *   reject  -> HumanAckReject -> Halted, worktree removed (operator aborts).
  *   approve -> HumanAckApprove -> Done, with an operator-approved proof (human-gate override of
  *             the L1/L2 disagreement; the maker still never mints evidence — this is an operator
  *             decision, recorded as such on the proof). Proof-before-Done preserved.
- *   resume  -> not yet wired (needs a runRun resume mode that re-enters the loop on the KEPT
- *             worktree). The worktree is preserved either way so reject/approve stay usable.
+ * The worktree is preserved on AwaitingHuman (run.ts finally) so either ack is usable. Re-entering
+ * the loop on the kept worktree ('resume') is NOT supported — the operator re-runs instead.
  */
 export function runAck(contractPath: string, decision: AckDecision): RunOutcome {
   const repoRoot = path.resolve(path.dirname(contractPath));
@@ -835,9 +929,9 @@ export function runAck(contractPath: string, decision: AckDecision): RunOutcome 
     };
   }
 
-  return fail(
-    'ack resume not yet implemented (needs a runRun resume mode); use reject or approve, or re-run',
-  );
+  // AckDecision is 'reject' | 'approve' (both handled above); unreachable, but keeps the control-
+  // flow analyzer satisfied without exposing a 'resume' entry point we do not implement.
+  return fail(`internal: unhandled ack decision '${decision}'`);
 }
 
 // ---------------------------------------------------------------------------
@@ -943,7 +1037,9 @@ function accumulateCost(
     apply(usage.cost_usd, tokens, 'true_bill');
     return;
   }
-  if (usage && typeof usage.estimated_cost_usd === 'number') {
+  // > 0 only, matching the true-bill branch above: a negative estimate (corrupt relay self-report)
+  // must not roll back spent_usd via the apply callback. Fall through to 'none' instead.
+  if (usage && typeof usage.estimated_cost_usd === 'number' && usage.estimated_cost_usd > 0) {
     apply(usage.estimated_cost_usd, tokens, 'estimate');
     return;
   }

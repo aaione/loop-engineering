@@ -37,10 +37,13 @@ export const EventSchema = z.enum([
   'CanStop', // VerifyL2 -> Done
   'Suspicious', // VerifyL2 -> Suspicious (L1 fail ∧ L2 pass)
   'RequestHuman', // * -> AwaitingHuman
-  'HumanAckResume', // AwaitingHuman -> Running (resets guards)
+  // Reserved for a future resume-mode / watchdog — currently UNDRIVEN. runAck exposes only
+  // approve/reject and there is no wall-clock watchdog, so AwaitingHuman is human-bound. Both stay
+  // in the table because they are legal, invariant-safe transitions (neither lets the maker stop).
+  'HumanAckResume', // AwaitingHuman -> Running (reserved: future resume mode; undriven today)
   'HumanAckApprove', // AwaitingHuman -> Done
   'HumanAckReject', // AwaitingHuman -> Halted
-  'HumanTimeout', // AwaitingHuman -> Halted
+  'HumanTimeout', // AwaitingHuman -> Halted (reserved: future watchdog; no auto-timeout today)
   'GuardTripped', // * -> Halted
   'FailFast', // * -> Failed (governor panic / schema corrupt / contract_ref mismatch)
 ]);

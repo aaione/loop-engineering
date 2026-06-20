@@ -54,9 +54,12 @@ export function checkBudget(state: State, _contract: LoopContract): GuardVerdict
 
 export function checkGlobalDailyCeiling(state: State, contract: LoopContract): GuardVerdict {
   const ceiling = contract.budget.global_daily_ceiling_usd;
-  // Per-run approximation: a single run breaching the account daily ceiling halts. True
-  // account-level enforcement (sum across concurrent runs) needs a shared store — documented
-  // boundary; this still caps any one run from blowing past the declared daily ceiling.
+  // ADVISORY / STRUCTURAL (C1): within a single run this guard is unreachable in practice — audit
+  // (L11) rejects global_daily_ceiling_usd < budget.usd, so ceiling >= cap_usd, and checkBudget
+  // (which runs first in ALL_GUARDS) halts at spent >= cap_usd before spent can reach the ceiling.
+  // It is kept as the cross-run defense's seam: true account-level enforcement (summing spend across
+  // concurrent runs against one daily ceiling) needs a shared, date-stamped store that a single
+  // run-scoped STATE.toml cannot provide. Until that exists this is a per-run cap, not a daily one.
   if (ceiling !== undefined && state.budget.spent_usd >= ceiling) {
     return {
       tripped: true,

@@ -32,11 +32,11 @@ export const PRICE_TABLE: Record<string, ModelPricing> = {
   'claude-opus-4': { input_per_1m: 15, output_per_1m: 75, cache_read_per_1m: 1.5, cache_creation_per_1m: 18.75 },
   'claude-sonnet-4': { input_per_1m: 3, output_per_1m: 15, cache_read_per_1m: 0.3, cache_creation_per_1m: 3.75 },
   'claude-haiku-4': { input_per_1m: 1, output_per_1m: 5, cache_read_per_1m: 0.1, cache_creation_per_1m: 1.25 },
-  'gpt-5': { input_per_1m: 1.25, output_per_1m: 10 },
+  'gpt-5': { input_per_1m: 1.25, output_per_1m: 10, cache_read_per_1m: 0.125 },
   'gpt-4.1': { input_per_1m: 2, output_per_1m: 8, cache_read_per_1m: 0.5 },
   'gpt-4o': { input_per_1m: 2.5, output_per_1m: 10, cache_read_per_1m: 1.25 },
   'o3': { input_per_1m: 2, output_per_1m: 8, cache_read_per_1m: 0.5 },
-  'codex': { input_per_1m: 1.25, output_per_1m: 10 },
+  'codex': { input_per_1m: 1.25, output_per_1m: 10, cache_read_per_1m: 0.125 },
 };
 
 export interface UsageEstimate {

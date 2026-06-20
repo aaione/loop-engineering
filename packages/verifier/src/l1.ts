@@ -74,24 +74,56 @@ interface L1RunResult {
   timedOut: boolean;
 }
 
-/** Secret-shaped env var names L1 must NEVER inherit into the maker-writable worktree.
- * Matches SECRET/TOKEN/PASSWORD/CREDENTIAL, the big vendor prefixes, AWS, and `*_KEY`. */
-const L1_SECRET_ENV_RE =
-  /(SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|ANTHROPIC|OPENAI|GITHUB|GITLAB|AWS|NODE_AUTH|DATABASE_URL|_DSN|_CONNECTION|_KEY$)/i;
+/**
+ * Minimal env ALLOWLIST for L1. L1 is the trust anchor and runs the contract command inside a
+ * maker-writable worktree. A maker that cannot pass L1 honestly will try to forge an exit 0 — and
+ * the single most direct forge vector is a loader/interceptor env var: NODE_OPTIONS=--require
+ * <worktree>/evil.js, NODE_PATH=<worktree>, LD_PRELOAD / DYLD_INSERT_LIBRARIES, BASH_ENV, or an
+ * npm_config_* key that npm/pnpm translate into NODE_OPTIONS. Any of these lets maker-planted code
+ * preload into the L1 process and process.exit(0), which mints genuine VerifierEvidence (defeating
+ * the whole trust gradient — exactly the threat the docstring above promises to block).
+ *
+ * The defense is an ALLOWLIST, not inherit-and-deny: a denylist can never anticipate the next Node
+ * loader flag or vendor interceptor var (NODE_OPTIONS was the gap here). We pass through ONLY the
+ * vars a CLI needs to resolve and run, and drop EVERYTHING else — secrets AND every loader/
+ * interceptor vector. P5: if a contract command genuinely needs a stripped var, the contract
+ * author sets it inline in the command; L1 fails loudly rather than inherit an injection surface.
+ */
+const L1_ENV_ALLOWLIST = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LANGUAGE',
+  'TZ',
+  'SHELL',
+  'TERM',
+  'SYSTEMROOT', // Windows: needed to locate system DLLs
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'PNPM_HOME', // pnpm global-bin resolution (host-level; not maker-injectable from the worktree)
+  'NVM_DIR', // node version-manager resolution (host-level)
+  'NO_COLOR', // honored by many CLIs to disable ANSI; harmless
+]);
+
+function isL1EnvAllowed(key: string): boolean {
+  if (L1_ENV_ALLOWLIST.has(key)) return true;
+  // The LC_* family (LC_ALL, LC_CTYPE, LC_MESSAGES, ...) is open-ended; allow the whole prefix so
+  // locale stays intact without enumerating every member.
+  return key.startsWith('LC_');
+}
 
 /**
- * Build a secret-stripped env for L1. L1 is the trust anchor and runs in a maker-writable
- * worktree: if the cmd executes maker code (or a hijacked binary), the full process.env —
- * OPENAI_API_KEY, ANTHROPIC_*, CI tokens — would be exfiltrable, and a forged exit 0 would
- * mint VerifierEvidence (defeating the whole trust gradient). Keep PATH/HOME/locale/pnpm+node
- * basics so the cmd still runs; drop anything secret-shaped. P5: if a needed var is stripped,
- * L1 fails loudly, never silently degrades.
+ * Build an allowlisted env for L1 (see L1_ENV_ALLOWLIST). Drops every secret AND every loader/
+ * interceptor vector, keeping only what a CLI needs to resolve and run.
  */
 function sanitizedL1Env(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    if (L1_SECRET_ENV_RE.test(k)) continue;
+    if (!isL1EnvAllowed(k)) continue;
     env[k] = v;
   }
   return env;
