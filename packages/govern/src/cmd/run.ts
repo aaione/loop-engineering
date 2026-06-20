@@ -98,30 +98,41 @@ function addWorktree(repoRoot: string): { worktree: string; branch: string; deps
   // worktree to verify the maker's diff. Without the deps it fails on missing modules,
   // indistinguishable from a real diff failure, and the loop spins forever. Share the main
   // repo's node_modules via a symlink (cheap, same filesystem under .govern/).
-  const depsResolved = linkNodeModules(repoRoot, worktree);
+  const depsResolved = cloneNodeModules(repoRoot, worktree);
   return { worktree, branch, depsResolved };
 }
 
 /**
- * Resolve the worktree's node_modules by symlinking the main repo's. Returns whether deps are
+ * Resolve the worktree's node_modules by CLONING the main repo's. Returns whether deps are
  * RESOLVED (true) or genuinely unresolvable (false):
- *   - main repo has no node_modules (test fixtures) -> true (nothing to resolve; not a failure)
+ *   - main repo has no node_modules (test fixtures) -> true (nothing to clone; not a failure)
  *   - worktree already has node_modules            -> true
- *   - symlink created                              -> true
- *   - symlink FAILED while the main repo HAS deps  -> false (M8: caller refuses rather than let
- *     install-dependent L1 fail mysteriously; cross-device / permission-denied are the usual cause)
+ *   - clone created                                -> true
+ *   - clone FAILED while the main repo HAS deps    -> false (M8: caller refuses rather than let
+ *     install-dependent L1 fail mysteriously)
+ *
+ * A CLONE, not a symlink: a maker running `pnpm install` (codex does this as a side-effect) writes
+ * THROUGH a symlink into the MAIN repo's node_modules — pnpm rewrites hoist symlinks to the
+ * worktree's own paths, which then dangle once the worktree is removed, corrupting the main repo
+ * (dogfood gap 2). A clone gives the worktree an INDEPENDENT node_modules the maker can mutate.
+ * On darwin, APFS copy-on-write (`cp -c`) makes the clone near-instant and storage-shared until
+ * written; elsewhere a deep copy (fs.cpSync). pnpm's symlink structure is preserved either way.
  */
-function linkNodeModules(repoRoot: string, worktree: string): boolean {
+function cloneNodeModules(repoRoot: string, worktree: string): boolean {
   const mainNm = path.join(repoRoot, 'node_modules');
   const wtNm = path.join(worktree, 'node_modules');
-  if (!fs.existsSync(mainNm)) return true; // no deps to share (minimal fixtures) — not a failure
+  if (!fs.existsSync(mainNm)) return true; // no deps to clone (minimal fixtures) — not a failure
   if (fs.existsSync(wtNm)) return true; // already resolved
   try {
-    fs.symlinkSync(mainNm, wtNm);
+    if (process.platform === 'darwin') {
+      execFileSync('cp', ['-c', '-R', mainNm, wtNm], { stdio: ['ignore', 'ignore', 'ignore'] });
+    } else {
+      fs.cpSync(mainNm, wtNm, { recursive: true });
+    }
     return true;
   } catch (e) {
     console.error(
-      `govern run: node_modules link into worktree failed (${(e as Error).message}) — refusing the run`,
+      `govern run: node_modules clone into worktree failed (${(e as Error).message}) — refusing the run`,
     );
     return false;
   }
@@ -133,7 +144,16 @@ function linkNodeModules(repoRoot: string, worktree: string): boolean {
  * snapshot detects that drift. Returns null when there is no node_modules (test fixtures) so the
  * caller skips the check. NB: size+mtime catches non-adversarial tamper; a maker that restores
  * both defeats it (a hermetic/read-only toolchain is the complete fix — documented boundary).
+ *
+ * Install-METADATA files are EXCLUDED (INSTALL_METADATA_RE): pnpm/npm rewrite .modules.yaml,
+ * workspace-state, and lockfiles on every `pnpm install` (codex runs this as a normal side-effect),
+ * but those files are NOT the L1 toolchain — typecheck resolves .bin/<tool> -> .pnpm/<pkg>, whose
+ * stat is unchanged by an install that adds no deps. Excluding them lets a maker's legitimate
+ * install through, while a real toolchain tamper (.bin target rewrite / .pnpm pkg content change)
+ * still trips the drift. (dogfood gap 1.)
  */
+/** pnpm/npm install-metadata files — excluded from the node_modules fingerprint (see above). */
+const INSTALL_METADATA_RE = /(^|\/)(\.modules\.yaml|\.pnpm-workspace-state[^/]*|lock\.yaml|package-lock\.json|yarn\.lock)$/;
 function nodeModulesFingerprint(worktree: string): string | null {
   const nm = path.join(worktree, 'node_modules');
   try {
@@ -152,6 +172,9 @@ function nodeModulesFingerprint(worktree: string): string | null {
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const e of entries) {
       const childRel = rel + '/' + e.name;
+      // Skip install metadata (see INSTALL_METADATA_RE) so a maker's `pnpm install` (codex does
+      // this) does not trip the drift halt, while a real toolchain tamper still does.
+      if (INSTALL_METADATA_RE.test(childRel)) continue;
       try {
         const st = fs.statSync(path.join(dir, e.name));
         h.update(childRel + '|' + st.size + ':' + st.mtimeMs + ';');
@@ -948,6 +971,7 @@ function buildMakerPrompt(contract: LoopContract): string {
     `Goal: ${contract.goal.natural_language}`,
     `Forbidden paths (do NOT modify): ${forbidden}`,
     `Blast radius: ${contract.constraints.blast_radius}`,
+    `Dependencies are PRE-INSTALLED in node_modules — do NOT run pnpm install, npm install, yarn, or any package manager; the L1 verifier runs against THIS exact toolchain and a drift detector guards it.`,
     `Make the smallest change that advances the goal. Do not touch tests or CI.`,
   ].join('\n');
 }

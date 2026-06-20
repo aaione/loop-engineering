@@ -36,8 +36,8 @@ verifiers:
   L1:
     # The frozen, un-gameable signal. A pass = typecheck green.
     cmd: 'pnpm typecheck'
-    # Placeholder sha — re-pin with `git rev-parse HEAD` before a real run.
-    test_frozen_at: '0000000000000000000000000000000000000000'
+    # Pinned to the round-2 enterprise-readiness HEAD for the dogfood run.
+    test_frozen_at: 'ef844113853dc8556404e8a2093d3de714545d00'
   L2:
     model: gpt-5.5
     acceptance_criteria: >
@@ -52,7 +52,9 @@ stop_conditions:
     - env_broken
 
 budget:
-  usd: 2
+  # codex single turn runs ~$2-3 via the relay's estimated_cost_usd; leave headroom under the cap
+  # so the post-maker budget re-check does not halt a legitimate first-iteration Done.
+  usd: 10
   iteration_cap: 5
   no_progress_window: 2
 

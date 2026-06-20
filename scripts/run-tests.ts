@@ -892,6 +892,35 @@ test('node_modules tamper: maker patching node_modules halts (L1 toolchain rewar
 });
 
 // =============================================================================
+// node_modules install-metadata exclusion — codex runs `pnpm install` as a normal side-effect,
+// rewriting .modules.yaml / workspace-state / lockfiles. Those are NOT the L1 toolchain (typecheck
+// runs .bin/<tool> -> .pnpm/<pkg>, untouched by a no-new-dep install), so the fingerprint must
+// ignore them — else codex can never reach Done. A real toolchain tamper still halts (test above).
+// =============================================================================
+test('node_modules: install metadata (.modules.yaml) does NOT trip drift (codex install side-effect)', async () => {
+  const { repo, sha, cleanup } = setupTempRepo();
+  try {
+    mkdirSync(nodePath.join(repo, 'node_modules'));
+    writeFileSync(nodePath.join(repo, 'node_modules', 'marker.json'), '{"v":1}');
+    const contractPath = writeContract(repo, sha, 'true', { noProgressWindow: 3, iterationCap: 3 });
+    const adapter: RuntimeAdapter = {
+      id: 'stub-install',
+      capabilities: () => CLAUDE_CAPABILITIES,
+      headless: async (_p, wt) => {
+        // Simulate codex's `pnpm install`: rewrite install metadata only (no toolchain change).
+        writeFileSync(nodePath.join(wt, 'node_modules', '.modules.yaml'), 'rewritten by install\n');
+        writeFileSync(nodePath.join(wt, 'node_modules', 'lock.yaml'), 'version: 1\n');
+        return { exit_code: 0, stdout: 'NOISE', stderr: '' };
+      },
+    };
+    const outcome = await runRun(contractPath, { adapter });
+    assert.equal(outcome.kind, 'Done', `expected Done (install metadata ignored), got ${JSON.stringify(outcome)}`);
+  } finally {
+    cleanup();
+  }
+});
+
+// =============================================================================
 // H1 closure — a maker planting .npmrc (node-options) in the worktree could forge an L1 exit-0;
 // the loader-config globs in allForbidden must catch it at the diff gate.
 // =============================================================================
